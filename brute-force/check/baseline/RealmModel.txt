@@ -1,0 +1,22 @@
+public interface org.keycloak.models.RealmModel extends org.keycloak.models.RoleContainerModel {
+  public abstract boolean isBruteForceProtected();
+  public abstract boolean isPermanentLockout();
+  public abstract int getFailureFactor();
+  public abstract int getMaxDeltaTimeSeconds();
+  public abstract int getMaxFailureWaitSeconds();
+  public abstract int getMaxTemporaryLockouts();
+  public abstract int getMinimumQuickLoginWaitSeconds();
+  public abstract int getWaitIncrementSeconds();
+  public abstract long getQuickLoginCheckMilliSeconds();
+  public abstract org.keycloak.representations.idm.RealmRepresentation$BruteForceStrategy getBruteForceStrategy();
+  public abstract void setBruteForceProtected(boolean);
+  public abstract void setBruteForceStrategy(org.keycloak.representations.idm.RealmRepresentation$BruteForceStrategy);
+  public abstract void setFailureFactor(int);
+  public abstract void setMaxDeltaTimeSeconds(int);
+  public abstract void setMaxFailureWaitSeconds(int);
+  public abstract void setMaxTemporaryLockouts(int);
+  public abstract void setMinimumQuickLoginWaitSeconds(int);
+  public abstract void setPermanentLockout(boolean);
+  public abstract void setQuickLoginCheckMilliSeconds(long);
+  public abstract void setWaitIncrementSeconds(int);
+}

@@ -1,0 +1,5 @@
+public interface org.keycloak.events.Details {
+  public static final java.lang.String NOT_BEFORE;
+  public static final java.lang.String NUM_FAILURES;
+  public static final java.lang.String REASON;
+}

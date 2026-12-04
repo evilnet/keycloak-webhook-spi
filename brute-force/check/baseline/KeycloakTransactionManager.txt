@@ -1,0 +1,3 @@
+public interface org.keycloak.models.KeycloakTransactionManager extends org.keycloak.models.KeycloakTransaction {
+  public abstract void enlistAfterCompletion(org.keycloak.models.KeycloakTransaction);
+}

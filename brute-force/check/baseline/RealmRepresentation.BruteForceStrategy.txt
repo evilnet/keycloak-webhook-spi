@@ -1,0 +1,6 @@
+public final class org.keycloak.representations.idm.RealmRepresentation$BruteForceStrategy extends java.lang.Enum<org.keycloak.representations.idm.RealmRepresentation$BruteForceStrategy> {
+  public static final org.keycloak.representations.idm.RealmRepresentation$BruteForceStrategy LINEAR;
+  public static final org.keycloak.representations.idm.RealmRepresentation$BruteForceStrategy MULTIPLE;
+  public static org.keycloak.representations.idm.RealmRepresentation$BruteForceStrategy valueOf(java.lang.String);
+  public static org.keycloak.representations.idm.RealmRepresentation$BruteForceStrategy[] values();
+}

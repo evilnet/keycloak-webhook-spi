@@ -1,0 +1,2 @@
+public interface org.keycloak.services.managers.BruteForceProtectorFactory extends org.keycloak.provider.ProviderFactory<org.keycloak.services.managers.BruteForceProtector> {
+}

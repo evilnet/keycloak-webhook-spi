@@ -1,0 +1,9 @@
+public interface org.keycloak.models.KeycloakContext {
+  public abstract jakarta.ws.rs.core.HttpHeaders getRequestHeaders();
+  public abstract org.keycloak.common.ClientConnection getConnection();
+  public abstract org.keycloak.http.HttpRequest getHttpRequest();
+  public abstract org.keycloak.models.ClientModel getClient();
+  public abstract org.keycloak.models.KeycloakUriInfo getUri();
+  public abstract org.keycloak.models.KeycloakUriInfo getUri(org.keycloak.urls.UrlType);
+  public abstract org.keycloak.sessions.AuthenticationSessionModel getAuthenticationSession();
+}
