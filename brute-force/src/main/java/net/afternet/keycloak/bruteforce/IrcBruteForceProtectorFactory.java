@@ -20,6 +20,9 @@ public class IrcBruteForceProtectorFactory implements BruteForceProtectorFactory
     /** Keycloak's own bound for its map of logins in progress. */
     private static final int MAX_IN_FLIGHT = 1000;
 
+    /** How many clients' ignored address headers are remembered (client ids come from the realms). */
+    private static final int MAX_LOGGED_CLIENTS = 1000;
+
     /** Stripes per lock family: enough that unrelated users and sources rarely share one. */
     private static final int LOCK_STRIPES = 256;
 
@@ -27,6 +30,8 @@ public class IrcBruteForceProtectorFactory implements BruteForceProtectorFactory
     private final KeyLocks userLocks = new KeyLocks(LOCK_STRIPES);
     private final KeyLocks sourceLocks = new KeyLocks(LOCK_STRIPES);
     private final Set<String> warnedRealms = ConcurrentHashMap.newKeySet();
+    /** Clients whose ignored address header has been logged; bounded, then it stops adding. */
+    private final LogOnce ignoredHeaders = new LogOnce(MAX_LOGGED_CLIENTS);
     private IrcBruteForceProtector.Node node;
 
     @Override
@@ -38,7 +43,8 @@ public class IrcBruteForceProtectorFactory implements BruteForceProtectorFactory
     public void init(Config.Scope config) {
         // A bad value throws here, which stops Keycloak's start with the setting named.
         Settings settings = Settings.from(config::get);
-        node = new IrcBruteForceProtector.Node(settings, inFlight, userLocks, sourceLocks, warnedRealms);
+        node = new IrcBruteForceProtector.Node(settings, inFlight, userLocks, sourceLocks, warnedRealms,
+                ignoredHeaders);
         String shared = config.get("sharedAddresses");
         log.infof("irc-brute-force: settings shared-addresses=%s pool-factor=%d familiar-ttl=%d source-limit=%d "
                 + "source-window=%d ipv6-prefix=%d",

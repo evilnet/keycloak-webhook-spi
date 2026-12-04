@@ -1,5 +1,6 @@
 package net.afternet.keycloak.bruteforce;
 
+import java.util.List;
 import java.util.function.Supplier;
 
 /** The provider's bookkeeping rules on plain values: generations, locks, lifespans, guard keys. */
@@ -66,12 +67,27 @@ public final class Rules {
     }
 
     /**
-     * The same-moment guard's key. A source that counts on the pool (unknown, or not familiar to
-     * the user) shares one slot per user, so parallel attempts cannot all pass the pool check
-     * before any is counted; a familiar source has a slot of its own.
+     * The same-moment guard's slots for an attempt (spec §4.6), each taken without waiting; if any
+     * is busy the attempt is refused and gives back what it took.
+     * <ul>
+     * <li>A familiar source: its own (user, source) slot, so the owner's places log in in parallel.
+     * <li>An unfamiliar known source: the user's pool slot, so parallel attempts cannot all pass the
+     * pool check before any is counted; and the source's slot (realm + source, across users), so
+     * parallel first-time attempts from one address cannot all pass the source check. No source
+     * slot while the source limit is off ({@code sourceLimit} 0).
+     * <li>An unknown source: the user's pool slot (it has no source record).
+     * </ul>
      */
-    public static String slotKey(String realmId, String userId, Source source, boolean familiar) {
-        return Records.pairKey(realmId, userId, source.known() && familiar ? source : Source.UNKNOWN);
+    public static List<String> slotKeys(String realmId, String userId, Source source, boolean familiar,
+            int sourceLimit) {
+        if (source.known() && familiar) {
+            return List.of(Records.pairKey(realmId, userId, source));
+        }
+        String pool = Records.pairKey(realmId, userId, Source.UNKNOWN);
+        if (source.known() && sourceLimit > 0) {
+            return List.of(pool, Records.sourceKey(realmId, source));
+        }
+        return List.of(pool);
     }
 
     /**

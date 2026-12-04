@@ -5,6 +5,7 @@ import jakarta.ws.rs.core.UriInfo;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
@@ -41,9 +42,10 @@ final class IrcBruteForceProtector implements BruteForceProtector {
     /**
      * Node-wide state. {@code userLocks} (by realm and user) and {@code sourceLocks} (by realm and
      * source) serialise each record's read-modify-write on this node; always user first, then source.
+     * {@code ignoredHeaders} remembers which clients' ignored address headers have been logged.
      */
     record Node(Settings settings, InFlight inFlight, KeyLocks userLocks, KeyLocks sourceLocks,
-            Set<String> warnedRealms) {
+            Set<String> warnedRealms, LogOnce ignoredHeaders) {
     }
 
     private static final Logger log = Logger.getLogger(IrcBruteForceProtector.class);
@@ -205,27 +207,26 @@ final class IrcBruteForceProtector implements BruteForceProtector {
             return false;
         }
 
-        // The slot first, then the records: whoever held it has committed its count by now.
-        String key = Rules.slotKey(realm.getId(), userId, src, familiar);
+        // The slots first, then the records: whoever held them has committed its count by now.
+        List<String> keys = Rules.slotKeys(realm.getId(), userId, src, familiar, settings.sourceLimit());
         String owner = Thread.currentThread().getName() + "#" + Thread.currentThread().getId();
-        switch (node.inFlight().enter(key, owner)) {
-            case TAKEN -> session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {
+        List<String> taken = node.inFlight().enterAll(keys, owner);
+        if (taken == null) {
+            logRefusal(ctx, userId, src, "in-flight"); // nothing counted, nothing held
+            return true;
+        }
+        if (!taken.isEmpty()) {
+            session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {
                 @Override
                 protected void commitImpl() {
-                    node.inFlight().release(key, owner);
+                    node.inFlight().releaseAll(taken, owner);
                 }
 
                 @Override
                 protected void rollbackImpl() {
-                    node.inFlight().release(key, owner);
+                    node.inFlight().releaseAll(taken, owner);
                 }
             });
-            case HELD -> {
-            }
-            case BUSY -> {
-                logRefusal(ctx, userId, src, "in-flight");
-                return true;
-            }
         }
 
         Kind refused;
@@ -244,6 +245,9 @@ final class IrcBruteForceProtector implements BruteForceProtector {
             return false;
         }
         if (refused != null) {
+            // A refused attempt records no failure (Keycloak answers it without a password check),
+            // so it holds no slot: the next attempt need not wait for this request to end.
+            node.inFlight().releaseAll(keys, owner);
             logRefusal(ctx, userId, src, refused.name().toLowerCase(Locale.ROOT));
             return true;
         }
@@ -306,13 +310,31 @@ final class IrcBruteForceProtector implements BruteForceProtector {
                 () -> grantType(ctx), client.isPublicClient(), client.isBearerOnly(),
                 client.getAttribute(RELAY_ATTRIBUTE));
         String header = null;
+        HttpHeaders headers = ctx.getRequestHeaders();
         if (relay) {
-            HttpHeaders headers = ctx.getRequestHeaders();
             header = headers == null ? null : headers.getHeaderString(ADDRESS_HEADER);
+        } else if (headers != null && headers.getHeaderString(ADDRESS_HEADER) != null) {
+            logIgnoredHeader(realm, client);
         }
         ClientConnection conn = connection != null ? connection : ctx.getConnection();
         String address = conn == null ? null : conn.getRemoteAddr();
         return SourceResolver.resolve(relay, header, address, settings.shared(), settings.ipv6Prefix());
+    }
+
+    /**
+     * A non-relay request (or a relay's request that did not authenticate it) carried the address
+     * header: it is ignored. Logged once per client, by client id only: the header's value is the
+     * sender's own text.
+     */
+    private void logIgnoredHeader(RealmModel realm, ClientModel client) {
+        if (!log.isDebugEnabled()) {
+            return;
+        }
+        String clientId = client == null ? "-" : client.getClientId();
+        if (node.ignoredHeaders().first(realm.getId() + "/" + clientId)) {
+            log.debugf("irc-brute-force: ignored the %s header from client %s in realm %s: not a relay that "
+                    + "authenticated in this request (logged once per client)", ADDRESS_HEADER, clientId, realm.getName());
+        }
     }
 
     private static String requestPath(KeycloakContext ctx) {
