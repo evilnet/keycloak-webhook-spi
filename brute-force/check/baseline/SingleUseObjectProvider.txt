@@ -1,0 +1,9 @@
+public interface org.keycloak.models.SingleUseObjectProvider extends org.keycloak.provider.Provider {
+  public abstract boolean contains(java.lang.String);
+  public abstract boolean putIfAbsent(java.lang.String, long);
+  public abstract boolean replace(java.lang.String, java.util.Map<java.lang.String, java.lang.String>);
+  public abstract java.util.Map<java.lang.String, java.lang.String> get(java.lang.String);
+  public abstract java.util.Map<java.lang.String, java.lang.String> remove(java.lang.String);
+  public abstract void put(java.lang.String, long, java.util.Map<java.lang.String, java.lang.String>);
+  public static final java.lang.String REVOKED_KEY;
+}

@@ -1,19 +1,26 @@
 #!/usr/bin/env bash
 # Does this module still fit a Keycloak version? Needs only Docker.
 #
-#   check-keycloak.sh [--interface|--behaviour] [--accept] [--only <check-name>] <keycloak-version>
-#
-# --only runs one behaviour check (after provider-active). IRCBF_CHECK_LOG=<file> keeps the
-# Keycloak log of the run.
+#   check-keycloak.sh [--interface|--behaviour] [--only <check-name>] <keycloak-version>
+#   check-keycloak.sh --interface --accept <keycloak-version>
 #
 # With neither --interface nor --behaviour, both layers run. Each failed check prints
 #   FAIL <check-name>: <what was expected, what happened>
 # and the script exits 1 at the end if any check failed; exit 0 means the module fits.
 #
+# The interface layer (no server) builds and unit-tests the module against that version's jars,
+# compares the signatures of the Keycloak types the module relies on (javap) with the baseline in
+# check/baseline/, and checks two facts about how Keycloak calls the module in that version's
+# bytecode. --accept rewrites the baseline from that version instead of comparing (read the
+# difference first, and run the behaviour layer after).
+#
 # The behaviour layer builds the jar for that version in a Maven container, starts that version's
 # official Keycloak image with it on a docker network of its own, and drives the token endpoint and
-# the admin REST API with curl from small containers on that network. Everything it creates is
-# named ircbf-check-<random>-... and removed on exit; it publishes no host port.
+# the admin REST API with curl from small containers on that network. --only runs one behaviour
+# check (after provider-active). IRCBF_CHECK_LOG=<file> keeps the Keycloak log of the run.
+#
+# Everything either layer creates is named ircbf-check-<random>-... and removed on exit; nothing
+# publishes a host port; Maven and javap run as the calling user.
 set -u -o pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -24,7 +31,8 @@ ADMIN_USER=admin
 ADMIN_PASSWORD=ircbf-check-admin
 
 usage() {
-    echo "usage: $0 [--interface|--behaviour] [--accept] [--only <check-name>] <keycloak-version>" >&2
+    echo "usage: $0 [--interface|--behaviour] [--only <check-name>] <keycloak-version>" >&2
+    echo "       $0 --interface --accept <keycloak-version>" >&2
     exit 2
 }
 
@@ -45,20 +53,17 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ -n "$VERSION" ] || usage
+if [ $ACCEPT = 1 ] && [ "$LAYER" != interface ]; then
+    echo "--accept rewrites the interface baseline: use it with --interface" >&2
+    usage
+fi
 case "$VERSION" in *[!A-Za-z0-9._-]*) echo "bad version: $VERSION" >&2; exit 2 ;; esac
 
 FAILED=0
 fail() { echo "FAIL $1: $2"; FAILED=1; }
 pass() { echo "PASS $1"; }
 
-# ---------------------------------------------------------------- interface layer
-
-interface_layer() {
-    echo "interface layer: not built yet"
-    FAILED=1
-}
-
-# ---------------------------------------------------------------- behaviour layer
+# ---------------------------------------------------------------- run-wide names and cleanup
 
 RUN="ircbf-check-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 NET=$RUN
@@ -78,6 +83,8 @@ cleanup() {
     docker network rm "$NET" >/dev/null 2>&1
     [ -n "$TMP" ] && rm -rf "$TMP"
 }
+
+# ---------------------------------------------------------------- behaviour layer
 
 # start_runner NAME: a container on the check network whose only job is to run curl; each has an
 # address of its own. Sets RUNNER to its name (not called in a subshell, so CREATED keeps it).
@@ -152,6 +159,20 @@ json_object() {
         exit 1 }'
 }
 
+# json_array_objects: each top-level object of the JSON array on stdin, one per line.
+json_array_objects() {
+    tr -d '\n' | awk '{
+        depth = 0; instr = 0; esc = 0; start = 0
+        for (j = 1; j <= length($0); j++) {
+            c = substr($0, j, 1)
+            if (instr) { if (esc) esc = 0; else if (c == "\\") esc = 1; else if (c == "\"") instr = 0; continue }
+            if (c == "\"") instr = 1
+            else if (c == "{") { if (depth == 0) start = j; depth++ }
+            else if (c == "}") { depth--; if (depth == 0) print substr($0, start, j - start + 1) }
+        }
+    }'
+}
+
 admin_token() {
     docker exec "$ADMIN_RUNNER" curl -s --max-time 30 \
         --data-urlencode grant_type=password --data-urlencode client_id=admin-cli \
@@ -196,10 +217,14 @@ reset_counts() {
 #   browser-flow-header-ignored 198.51.100.48, and its runner's own address
 #   public-relay-not-relay      203.0.113.120, 203.0.113.121, and its runner's own address
 #   pool-holds-under-burst      203.0.113.161-200 (40 strangers), 203.0.113.201
-#   spray-counts-under-burst    203.0.113.70
+#   spray-counts-under-burst    203.0.113.70 (users spray01-spray12, and fifth)
 #   pair-holds-under-burst      203.0.113.80
+#   familiar-sources-in-parallel 198.51.100.64, 198.51.100.65 (both made familiar first)
+#   console-shows-pair-lock     203.0.113.20
+#   console-unlock-releases-pair 203.0.113.21
+#   event-carries-source        203.0.113.30
 #   detection-off               203.0.113.60
-# (203.0.113.20, .30 and .40 are kept for the console and event checks.)
+#   permanent-lockout-not-applied 203.0.113.40
 # Every check also runs curl from a container of its own, so the connection address is its own too.
 
 check_provider_active() {
@@ -279,6 +304,14 @@ check_nonrelay_header_ignored() {
     # Control: the lock is that connection's pair, not the whole user.
     code=$(login "$r" relay other right-password 203.0.113.10)
     [ "$code" = 200 ] || { fail $name "expected relay + header 203.0.113.10 to log in (only the connection's address is locked), got $code"; return; }
+    # The ignored header is logged once for the client, by client id, never with its value.
+    local log lines
+    log=$(docker logs "$KC" 2>&1)
+    lines=$(printf '%s\n' "$log" | grep -c 'ignored the X-IRC-Client-Address header from client plain ')
+    [ "$lines" = 1 ] || { fail $name "expected the ignored header logged once (debug) for client plain, found $lines lines"; return; }
+    if printf '%s\n' "$log" | grep -q '203\.0\.113\.9\b'; then
+        fail $name "the header's value 203.0.113.9 appears in the Keycloak log: $(printf '%s\n' "$log" | grep '203\.0\.113\.9\b' | head -1)"; return
+    fi
     pass $name
 }
 
@@ -405,17 +438,39 @@ check_pool_holds_under_burst() {
 }
 
 check_spray_counts_under_burst() {
-    local name=spray-counts-under-burst r out wave code
+    local name=spray-counts-under-burst r out wave code u i sum failures users=()
     start_runner spray && reset_counts || { fail $name "setup failed"; return; }
     r=$RUNNER
-    # 16 failures from one address, 4 per user: four waves, each the four users at once (each
-    # user's attempts are one at a time by design, so a wave is the most that can run together).
-    for wave in 1 2 3 4; do
-        out=$(burst "$r" relay wrong-password owner 203.0.113.70 other 203.0.113.70 third 203.0.113.70 fourth 203.0.113.70)
-        [ "$(printf '%s\n' "$out" | grep -c '^401$')" = 4 ] || { fail $name "wave $wave: expected 4 x 401, got: $(echo $out)"; return; }
+    for i in $(seq -w 1 12); do users+=("spray$i"); done
+    # One stranger address (203.0.113.70) sprays 12 users in 8 waves of 3 different users at once;
+    # each user is in exactly 2 waves. Why these numbers (source-limit 8, pair limit 3, pool 9):
+    # - First-time logins from one address go one at a time (the source's slot), so each wave lets
+    #   in at least one attempt and refuses the rest as busy, or lets them in one after another.
+    # - No user can be refused by its own records before the source locks: a user has at most one
+    #   earlier failure from this address when its second wave comes (pair limit 3, pool 9). So
+    #   the attempt holding the source's slot is counted unless the source is already locked.
+    # - Hence after 8 waves the source has counted at least 8 and is locked; and because each
+    #   attempt reads the source count only while holding the slot, after the previous holder's
+    #   failure was committed, it cannot count past 8. Exactly 8.
+    # - Waves of 3 (not 4) so that a provider which lets parallel attempts all pass the source
+    #   check (one slot per user only) overshoots: 3, 6, then 9.
+    # Every one of these failures is also counted on that user's pool (unfamiliar source), and
+    # nothing else touches these users, so the sum of their numFailures is what the source counted.
+    for wave in $(seq 0 7); do
+        local args=()
+        for i in 0 1 2; do args+=("${users[$(( (wave * 3 + i) % 12 ))]}" 203.0.113.70); done
+        out=$(burst "$r" relay wrong-password "${args[@]}")
+        [ "$(printf '%s\n' "$out" | grep -c '^401$')" = 3 ] || { fail $name "wave $((wave + 1)): expected 3 x 401, got: $(echo $out)"; return; }
     done
     code=$(login "$r" relay fifth right-password 203.0.113.70)
     [ "$code" = 401 ] || { fail $name "expected 203.0.113.70 refused for fifth (source-limit=8 reached under parallel failures), got $code"; return; }
+    sum=0
+    for u in "${users[@]}"; do
+        failures=$(status "$(user_id "$u")" numFailures)
+        [ -n "$failures" ] || { fail $name "no brute-force status for $u"; return; }
+        sum=$((sum + failures))
+    done
+    [ "$sum" = 8 ] || { fail $name "expected exactly 8 failures counted from 203.0.113.70 (the source limit; the sum of the 12 users' numFailures), got $sum"; return; }
     pass $name
 }
 
@@ -441,6 +496,119 @@ check_pair_holds_under_burst() {
     disabled=$(status "$id" disabled)
     [ "$disabled" = true ] || { fail $name "expected the console to show the pair lock (disabled true), got '$disabled'"; return; }
     pass $name
+}
+
+check_familiar_sources_in_parallel() {
+    local name=familiar-sources-in-parallel r out round code a id failures disabled
+    start_runner familiar && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    id=$(user_id owner)
+    for a in 198.51.100.64 198.51.100.65; do
+        code=$(login "$r" relay owner right-password $a)
+        [ "$code" = 200 ] || { fail $name "setup: owner's familiar login from $a returned $code"; return; }
+    done
+    # Three rounds, each two wrong passwords from each familiar address, all four at once. A
+    # familiar address has a slot of its own, so in every round at least one attempt per address
+    # is let in and counted on its pair: after three rounds both pairs (limit 3) are locked.
+    for round in 1 2 3; do
+        out=$(burst "$r" relay wrong-password owner 198.51.100.64 owner 198.51.100.64 owner 198.51.100.65 owner 198.51.100.65)
+        [ "$(printf '%s\n' "$out" | grep -c '^401$')" = 4 ] || { fail $name "round $round: expected 4 x 401, got: $(echo $out)"; return; }
+    done
+    for a in 198.51.100.64 198.51.100.65; do
+        code=$(login "$r" relay owner right-password $a)
+        [ "$code" = 401 ] || { fail $name "expected the right password from $a refused (its pair locked), got $code"; return; }
+    done
+    disabled=$(status "$id" disabled)
+    [ "$disabled" = true ] || { fail $name "expected the console to show the pair locks (disabled true), got '$disabled'"; return; }
+    failures=$(status "$id" numFailures)
+    [ "$failures" = 0 ] || { fail $name "expected numFailures 0 (familiar failures never count on the pool), got '$failures'"; return; }
+    pass $name
+}
+
+check_console_shows_pair_lock() {
+    local name=console-shows-pair-lock r code i id disabled
+    start_runner showlock && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    id=$(user_id owner)
+    for i in 1 2 3; do
+        code=$(login "$r" relay owner wrong-password 203.0.113.20)
+        [ "$code" = 401 ] || { fail $name "wrong password $i from 203.0.113.20 returned $code, expected 401"; return; }
+    done
+    # 3 of the pool's 9: only the pair lock can make the console say disabled.
+    disabled=$(status "$id" disabled)
+    [ "$disabled" = true ] || { fail $name "expected the console's lock status disabled true (pair owner/203.0.113.20 locked), got '$disabled'"; return; }
+    pass $name
+}
+
+check_console_unlock_releases_pair() {
+    local name=console-unlock-releases-pair r code i id disabled
+    start_runner unlock && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    id=$(user_id owner)
+    for i in 1 2 3; do
+        code=$(login "$r" relay owner wrong-password 203.0.113.21)
+        [ "$code" = 401 ] || { fail $name "wrong password $i from 203.0.113.21 returned $code, expected 401"; return; }
+    done
+    code=$(login "$r" relay owner right-password 203.0.113.21)
+    [ "$code" = 401 ] || { fail $name "setup: expected the right password from 203.0.113.21 refused before the unlock (pair locked), got $code"; return; }
+    disabled=$(status "$id" disabled)
+    [ "$disabled" = true ] || { fail $name "setup: expected the console to show the lock before the unlock, got '$disabled'"; return; }
+    code=$(admin_send DELETE "/admin/realms/$REALM/attack-detection/brute-force/users/$id")
+    [ "$code" = 204 ] || { fail $name "the console's unlock (DELETE) returned $code"; return; }
+    code=$(login "$r" relay owner right-password 203.0.113.21)
+    [ "$code" = 200 ] || { fail $name "expected the right password from 203.0.113.21 to log in after the unlock, got $code"; return; }
+    disabled=$(status "$id" disabled)
+    [ "$disabled" = false ] || { fail $name "expected the console to show disabled false after the unlock, got '$disabled'"; return; }
+    pass $name
+}
+
+check_event_carries_source() {
+    local name=event-carries-source r code i id events
+    start_runner event && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    id=$(user_id owner)
+    for i in 1 2 3; do
+        code=$(login "$r" relay owner wrong-password 203.0.113.30)
+        [ "$code" = 401 ] || { fail $name "wrong password $i from 203.0.113.30 returned $code, expected 401"; return; }
+    done
+    events=$(admin_get "/admin/realms/$REALM/events?type=USER_DISABLED_BY_TEMPORARY_LOCKOUT&max=1000" | json_array_objects)
+    printf '%s\n' "$events" | grep -F '"ipAddress":"203.0.113.30"' | grep -F "\"userId\":\"$id\"" \
+        | grep -qF '"irc_bf_record":"pair"' \
+        || { fail $name "expected a USER_DISABLED_BY_TEMPORARY_LOCKOUT event for owner with ipAddress 203.0.113.30 and details.irc_bf_record pair, got: $(printf '%s\n' "$events" | grep -F 203.0.113.30 || echo none for that address)"; return; }
+    pass $name
+}
+
+# Runs last: it changes the realm, and puts the setting back whatever happens.
+check_permanent_lockout_not_applied() {
+    local name=permanent-lockout-not-applied r code id problem= back warnings
+    start_runner permanent && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    id=$(user_id third)
+    code=$(admin_send PUT "/admin/realms/$REALM" '{"permanentLockout":true}')
+    if [ "$code" = 204 ]; then
+        problem=$(permanent_lockout_steps "$r" "$id")
+    else
+        problem="turning Permanent Lockout on returned $code"
+    fi
+    back=$(admin_send PUT "/admin/realms/$REALM" '{"permanentLockout":false}')
+    [ "$back" = 204 ] || { fail $name "turning Permanent Lockout back off returned $back${problem:+; also: $problem}"; return; }
+    [ -z "$problem" ] || { fail $name "$problem"; return; }
+    warnings=$(docker logs "$KC" 2>&1 | grep -c 'irc-brute-force: realm ircbf-check has Permanent Lockout on')
+    [ "$warnings" = 1 ] || { fail $name "expected the provider's warning about Permanent Lockout exactly once in the Keycloak log, found it $warnings times"; return; }
+    pass $name
+}
+
+# permanent_lockout_steps RUNNER THIRD-ID: prints what went wrong, or nothing.
+permanent_lockout_steps() {
+    local r=$1 id=$2 code i enabled
+    for i in 1 2 3 4 5; do
+        code=$(login "$r" relay third wrong-password 203.0.113.40)
+        [ "$code" = 401 ] || { echo "wrong password $i from 203.0.113.40 returned $code, expected 401"; return; }
+    done
+    code=$(login "$r" relay third right-password 203.0.113.40)
+    [ "$code" = 401 ] || { echo "expected the right password from 203.0.113.40 refused (the temporary pair lock still applies), got $code"; return; }
+    enabled=$(admin_get "/admin/realms/$REALM/users/$id" | first_value enabled)
+    [ "$enabled" = true ] || { echo "expected third still enabled after 5 failures with Permanent Lockout on, got enabled '$enabled'"; return; }
 }
 
 check_detection_off() {
@@ -473,7 +641,9 @@ check_detection_off() {
 
 CHECKS="provider-active stranger-locked-owner-open pool-caps-spread nonrelay-header-ignored relay-no-header
 shared-is-unknown source-limit parallel-two-addresses browser-flow-header-ignored public-relay-not-relay
-pool-holds-under-burst spray-counts-under-burst pair-holds-under-burst detection-off"
+pool-holds-under-burst spray-counts-under-burst pair-holds-under-burst familiar-sources-in-parallel
+console-shows-pair-lock console-unlock-releases-pair event-carries-source detection-off
+permanent-lockout-not-applied"
 
 behaviour_layer() {
     local c found=0
@@ -482,10 +652,7 @@ behaviour_layer() {
         [ $found = 1 ] || { echo "unknown check: $ONLY (checks: $(echo $CHECKS))" >&2; exit 2; }
     fi
 
-    trap cleanup EXIT
-    trap 'exit 130' INT TERM
-    TMP=$(mktemp -d)
-    mkdir -p "$TMP/import" "$HOME/.m2"
+    mkdir -p "$TMP/import"
     cp "$HERE/check/realm.json" "$TMP/import/$REALM-realm.json"
 
     docker network create "$NET" >/dev/null || { fail keycloak-start "could not create docker network $NET"; return; }
@@ -509,7 +676,7 @@ behaviour_layer() {
     docker create --name "$KC" --network "$NET" \
         -e KC_BOOTSTRAP_ADMIN_USERNAME=$ADMIN_USER -e KC_BOOTSTRAP_ADMIN_PASSWORD=$ADMIN_PASSWORD \
         "quay.io/keycloak/keycloak:$VERSION" start-dev --import-realm \
-        --log-level=INFO,org.keycloak.services.DefaultKeycloakSessionFactory:debug \
+        --log-level=INFO,org.keycloak.services.DefaultKeycloakSessionFactory:debug,net.afternet.keycloak.bruteforce:debug \
         --spi-brute-force-protector--irc-brute-force--shared-addresses=192.0.2.0/24 \
         --spi-brute-force-protector--irc-brute-force--source-limit=8 >/dev/null \
         || { fail keycloak-start "docker create failed for quay.io/keycloak/keycloak:$VERSION"; return; }
@@ -544,6 +711,167 @@ behaviour_layer() {
         "check_$(echo "$c" | tr - _)"
     done
 }
+
+# ---------------------------------------------------------------- interface layer
+
+BASELINE=$HERE/check/baseline
+
+# The Keycloak types the module relies on, one per line: class, filter, reason (split at the first
+# two spaces, so a filter has no literal space; use [[:space:]]). The filter "-" keeps the whole
+# class (public and protected members); anything else is an extended regex, and only the member
+# lines matching it are kept. Internal types (keycloak-server-spi-private,
+# keycloak-services) are listed for what the module uses of them; public ones (keycloak-server-spi,
+# keycloak-common, keycloak-core) only where a behaviour hangs on them that the compile cannot see.
+# Not listed: ClientModel, UserModel, KeycloakSession, KeycloakSessionFactory, RealmProvider and
+# Config.Scope (public; the module uses plain getters whose signatures the compile step checks).
+INTERFACE_CLASSES='
+org.keycloak.services.managers.BruteForceProtector - internal SPI the provider implements: a new method with a default body would compile and silently run Keycloak code instead
+org.keycloak.services.managers.BruteForceProtectorFactory - internal SPI the factory implements
+org.keycloak.services.managers.BruteForceProtectorSpi - the SPI name behind the option names and the internal-SPI warning
+org.keycloak.models.UserLoginFailureProvider - the per-user record that holds the pool, and that the console reads and removes
+org.keycloak.models.UserLoginFailureModel - the pool counter fields in the per-user record
+org.keycloak.models.SingleUseObjectProvider - where pair, familiar, source and index records live, with their lifespans
+org.keycloak.models.RealmModel BruteForce|PermanentLockout|FailureFactor|WaitIncrement|QuickLogin|MaxFailureWait|MaxDeltaTime|MaxTemporaryLockouts the realm Brute Force Detection settings the provider reads
+org.keycloak.models.utils.KeycloakModelUtils runJobInTransaction internal: records are written in their own transaction, committed before the call returns
+org.keycloak.events.EventBuilder EventBuilder\(|[[:space:]](event|ipAddress|user|detail|success)\( internal: the lockout event and its fields
+org.keycloak.events.EventType USER_DISABLED_BY_TEMPORARY_LOCKOUT internal: the lockout event type
+org.keycloak.events.Details [[:space:]](REASON|NUM_FAILURES|NOT_BEFORE); internal: the lockout event detail names
+org.keycloak.models.KeycloakTransactionManager enlistAfterCompletion the same-moment slots are released when the request transaction ends
+org.keycloak.models.AbstractKeycloakTransaction (commit|rollback)Impl\( the release runs in these
+org.keycloak.models.KeycloakContext getClient\(|getAuthenticationSession\(|getRequestHeaders\(|getConnection\(|getUri\(|getHttpRequest\( where the relay decision and the source come from
+org.keycloak.models.KeycloakUriInfo getPath\( the request path: token endpoint (relay) and admin API tests
+org.keycloak.http.HttpRequest getDecodedFormParameters\( the grant_type of the request (relay test)
+org.keycloak.common.ClientConnection getRemoteAddr\( the connection address, the source of a non-relay login
+org.keycloak.common.util.Time currentTimeMillis\( the clock every record is timed with
+org.keycloak.representations.idm.RealmRepresentation$BruteForceStrategy - linear or multiple wait increase
+'
+
+# start_javap: a container with a JDK and read access to the local Maven repository, no network.
+JAVAP=
+start_javap() {
+    JAVAP=$RUN-javap
+    CREATED+=("$JAVAP")
+    docker run -d --name "$JAVAP" --network none --user "$(id -u):$(id -g)" \
+        -v "$HOME/.m2/repository/org/keycloak":/kc:ro --entrypoint sleep "$MAVEN_IMAGE" 3600 >/dev/null
+}
+
+# normalised_javap CLASS FILTER: the class signature, stable across runs: the "Compiled from" line
+# dropped, the header first, the member lines (filtered) sorted, the closing brace last.
+normalised_javap() {
+    local raw header
+    raw=$(docker exec "$JAVAP" javap -protected -cp "$JAVAP_CP" "$1" 2>/dev/null | grep -v '^Compiled from ') || return 1
+    [ -n "$raw" ] || return 1
+    header=$(printf '%s\n' "$raw" | head -1)
+    printf '%s\n' "$header"
+    printf '%s\n' "$raw" | sed '1d;$d' | if [ "$2" = - ]; then cat; else grep -E -- "$2" || true; fi | LC_ALL=C sort
+    echo '}'
+}
+
+# method_calls CLASS METHOD: the methods that METHOD of CLASS calls, in bytecode order.
+method_calls() {
+    docker exec "$JAVAP" javap -c -p -cp "$JAVAP_CP" "$1" 2>/dev/null | awk -v m="$2" '
+        /^  [^ ]/ { inm = ($0 ~ ("[ .]" m "\\(")); next }
+        inm && /\/\/ (Interface)?Method / { sub(/.*\/\/ (Interface)?Method /, ""); print }'
+}
+
+# first_line PATTERN: the number of the first line on stdin containing PATTERN (fixed text), or nothing.
+first_line() { grep -nF -- "$1" | head -1 | cut -d: -f1; }
+
+# How Keycloak calls the module, which no signature shows. Each prints FAIL interface ... when the
+# version's bytecode no longer does what the module's trust rules rest on.
+interface_facts() {
+    local calls check process
+    # 1. The token endpoint authenticates the client (checkClient: AuthorizeClientUtil) before it
+    #    hands the request to the grant (OAuth2GrantType.process): so a password grant whose client
+    #    is a relay reaches the provider only after the relay authenticated (RelayRequest).
+    calls=$(method_calls org.keycloak.protocol.oidc.endpoints.TokenEndpoint processGrantRequest)
+    check=$(printf '%s\n' "$calls" | first_line 'checkClient:()V')
+    process=$(printf '%s\n' "$calls" | first_line 'OAuth2GrantType.process:')
+    if [ -z "$check" ] || [ -z "$process" ] || [ "$check" -ge "$process" ]; then
+        fail "interface TokenEndpoint.processGrantRequest" "expected checkClient() before OAuth2GrantType.process() (client authentication before the grant); calls in that version: $(echo $calls)"
+    elif ! method_calls org.keycloak.protocol.oidc.endpoints.TokenEndpoint checkClient | grep -qF 'AuthorizeClientUtil.authorizeClient:'; then
+        fail "interface TokenEndpoint.checkClient" "expected it to call AuthorizeClientUtil.authorizeClient (client authentication); it does not in that version"
+    fi
+    # 2. The console's unlock removes the per-user record itself, without asking the provider: the
+    #    provider reads "record gone" as "an admin cleared this user" and drops the pair locks.
+    calls=$(method_calls org.keycloak.services.resources.admin.AttackDetectionResource clearBruteForceForUser)
+    if ! printf '%s\n' "$calls" | grep -qF 'UserLoginFailureProvider.removeUserLoginFailure:' \
+            || printf '%s\n' "$calls" | grep -qF 'BruteForceProtector'; then
+        fail "interface AttackDetectionResource.clearBruteForceForUser" "expected the unlock to call UserLoginFailureProvider.removeUserLoginFailure directly and nothing on BruteForceProtector; calls in that version: $(echo $calls)"
+    fi
+}
+
+interface_layer() {
+    local line cls filter reason simple out a missing=() changed=0
+    echo "interface layer: Keycloak $VERSION"
+    # 1. Build and unit-test against that version: a changed or removed signature fails here.
+    CREATED+=("$RUN-test")
+    if ! docker run --name "$RUN-test" --user "$(id -u):$(id -g)" \
+            -v "$HOME/.m2":/var/maven/.m2 -e MAVEN_CONFIG=/var/maven/.m2 -v "$HERE":/src:ro "$MAVEN_IMAGE" \
+            sh -c 'mkdir /tmp/w && cp -r /src/pom.xml /src/src /tmp/w/ && cd /tmp/w \
+                   && mvn -q -B -Duser.home=/var/maven -Dkeycloak.version="$1" test' sh "$VERSION"; then
+        fail "interface build" "mvn test with -Dkeycloak.version=$VERSION failed (output above): a signature the module uses changed, or a unit test failed"
+    fi
+    docker rm -f "$RUN-test" >/dev/null 2>&1
+
+    # 2. The version's jars, from the local Maven repository the build just filled.
+    JAVAP_CP=
+    for a in keycloak-server-spi keycloak-server-spi-private keycloak-services keycloak-common keycloak-core; do
+        if [ -f "$HOME/.m2/repository/org/keycloak/$a/$VERSION/$a-$VERSION.jar" ]; then
+            JAVAP_CP=${JAVAP_CP:+$JAVAP_CP:}/kc/$a/$VERSION/$a-$VERSION.jar
+        else
+            missing+=("$a-$VERSION.jar")
+        fi
+    done
+    if [ ${#missing[@]} -gt 0 ]; then
+        fail "interface jars" "not in $HOME/.m2/repository: ${missing[*]} (does Keycloak $VERSION exist on Maven Central?)"
+        return
+    fi
+    start_javap || { fail "interface javap" "could not start a $MAVEN_IMAGE container"; return; }
+
+    mkdir -p "$TMP/interface"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        cls=${line%% *}; line=${line#* }
+        filter=${line%% *}; reason=${line#* }
+        simple=${cls##*.}; simple=${simple//\$/.}
+        out=$TMP/interface/$simple.txt
+        if ! normalised_javap "$cls" "$filter" >"$out"; then
+            fail "interface $cls" "javap found no such class in Keycloak $VERSION ($reason)"
+            continue
+        fi
+        if [ $ACCEPT = 1 ]; then
+            continue # written below, once the build and the facts have passed
+        elif [ ! -f "$BASELINE/$simple.txt" ]; then
+            fail "interface $cls" "no baseline ($BASELINE/$simple.txt); run --interface --accept on the version the module was checked with"
+        elif ! diff -q "$BASELINE/$simple.txt" "$out" >/dev/null; then
+            fail "interface $cls" "differs from the baseline (taken from Keycloak $(cat "$BASELINE/keycloak-version" 2>/dev/null || echo '?')); the module relies on it for: $reason"
+            diff -u --label "baseline/$simple.txt" --label "Keycloak $VERSION" "$BASELINE/$simple.txt" "$out"
+            changed=1
+        fi
+    done <<<"$INTERFACE_CLASSES"
+
+    interface_facts
+
+    if [ $ACCEPT = 1 ] && [ $FAILED = 1 ]; then
+        echo "baseline not rewritten: see the FAIL lines above"
+    elif [ $ACCEPT = 1 ]; then
+        mkdir -p "$BASELINE"
+        rm -f "$BASELINE"/*.txt
+        cp "$TMP/interface"/*.txt "$BASELINE/"
+        echo "$VERSION" >"$BASELINE/keycloak-version"
+        echo "baseline rewritten from Keycloak $VERSION in $BASELINE (review it with git diff; run the behaviour layer next)"
+    elif [ $changed = 0 ] && [ $FAILED = 0 ]; then
+        echo "PASS interface (build, $(grep -c . <<<"$INTERFACE_CLASSES") classes, 2 facts)"
+    fi
+}
+
+# ---------------------------------------------------------------- run
+
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+TMP=$(mktemp -d)
+mkdir -p "$HOME/.m2" # as the calling user, so Docker never creates it as root
 
 case "$LAYER" in
     interface) interface_layer ;;

@@ -1,0 +1,6 @@
+public interface org.keycloak.models.UserLoginFailureProvider extends org.keycloak.provider.Provider {
+  public abstract org.keycloak.models.UserLoginFailureModel addUserLoginFailure(org.keycloak.models.RealmModel, java.lang.String);
+  public abstract org.keycloak.models.UserLoginFailureModel getUserLoginFailure(org.keycloak.models.RealmModel, java.lang.String);
+  public abstract void removeAllUserLoginFailures(org.keycloak.models.RealmModel);
+  public abstract void removeUserLoginFailure(org.keycloak.models.RealmModel, java.lang.String);
+}

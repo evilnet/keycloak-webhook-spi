@@ -1,0 +1,4 @@
+public abstract class org.keycloak.models.AbstractKeycloakTransaction implements org.keycloak.models.KeycloakTransaction {
+  protected abstract void commitImpl();
+  protected abstract void rollbackImpl();
+}

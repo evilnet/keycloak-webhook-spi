@@ -1,0 +1,7 @@
+public final class org.keycloak.models.utils.KeycloakModelUtils {
+  public static <V> V runJobInTransactionWithResult(org.keycloak.models.KeycloakSessionFactory, org.keycloak.models.KeycloakContext, org.keycloak.models.KeycloakSessionTaskWithResult<V>, java.lang.String);
+  public static <V> V runJobInTransactionWithResult(org.keycloak.models.KeycloakSessionFactory, org.keycloak.models.KeycloakSessionTaskWithResult<V>);
+  public static void runJobInTransaction(org.keycloak.models.KeycloakSessionFactory, org.keycloak.models.KeycloakContext, org.keycloak.models.KeycloakSessionTask);
+  public static void runJobInTransaction(org.keycloak.models.KeycloakSessionFactory, org.keycloak.models.KeycloakSessionTask);
+  public static void runJobInTransactionWithTimeout(org.keycloak.models.KeycloakSessionFactory, org.keycloak.models.KeycloakSessionTask, int);
+}
