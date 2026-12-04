@@ -36,5 +36,9 @@ class CidrListTest {
         assertTrue(e.getMessage().contains("10.0.0.0/33"));
         assertThrows(IllegalArgumentException.class, () -> CidrList.parse("example.org/24")); // never a DNS lookup
         assertThrows(IllegalArgumentException.class, () -> CidrList.parse("example.org"));
+        for (String bad : new String[]{"10.0.0.0/08", "10.0.0.0/008"}) {
+            var z = assertThrows(IllegalArgumentException.class, () -> CidrList.parse(bad));
+            assertTrue(z.getMessage().contains(bad));
+        }
     }
 }
