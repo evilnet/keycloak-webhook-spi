@@ -20,19 +20,25 @@ public class IrcBruteForceProtectorFactory implements BruteForceProtectorFactory
     /** Keycloak's own bound for its map of logins in progress. */
     private static final int MAX_IN_FLIGHT = 1000;
 
+    /** Stripes per lock family: enough that unrelated users and sources rarely share one. */
+    private static final int LOCK_STRIPES = 256;
+
     private final InFlight inFlight = new InFlight(MAX_IN_FLIGHT);
+    private final KeyLocks userLocks = new KeyLocks(LOCK_STRIPES);
+    private final KeyLocks sourceLocks = new KeyLocks(LOCK_STRIPES);
     private final Set<String> warnedRealms = ConcurrentHashMap.newKeySet();
-    private Settings settings;
+    private IrcBruteForceProtector.Node node;
 
     @Override
     public BruteForceProtector create(KeycloakSession session) {
-        return new IrcBruteForceProtector(session, settings, inFlight, warnedRealms);
+        return new IrcBruteForceProtector(session, node);
     }
 
     @Override
     public void init(Config.Scope config) {
         // A bad value throws here, which stops Keycloak's start with the setting named.
-        settings = Settings.from(config::get);
+        Settings settings = Settings.from(config::get);
+        node = new IrcBruteForceProtector.Node(settings, inFlight, userLocks, sourceLocks, warnedRealms);
         String shared = config.get("sharedAddresses");
         log.infof("irc-brute-force: settings shared-addresses=%s pool-factor=%d familiar-ttl=%d source-limit=%d "
                 + "source-window=%d ipv6-prefix=%d",
