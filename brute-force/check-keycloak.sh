@@ -104,6 +104,35 @@ login() {
         "http://$KC:8080/realms/$REALM/protocol/openid-connect/token"
 }
 
+# burst RUNNER CLIENT PASSWORD USER ADDRESS [USER ADDRESS ...]: one password-grant login per
+# (user, header address) pair, all started at once from inside the runner; prints one HTTP status
+# per line.
+burst() {
+    local runner=$1 client=$2 password=$3 secret=
+    shift 3
+    case "$client" in
+        relay) secret=relay-secret ;;
+        plain) secret=plain-secret ;;
+    esac
+    docker exec "$runner" sh -c '
+        url=$1 client=$2 secret=$3 password=$4
+        shift 4
+        while [ $# -ge 2 ]; do
+            user=$1 addr=$2
+            shift 2
+            curl -s -o /dev/null -w "%{http_code}\n" --max-time 60 -H "X-IRC-Client-Address: $addr" \
+                --data-urlencode grant_type=password --data-urlencode "client_id=$client" \
+                --data-urlencode "client_secret=$secret" --data-urlencode "username=$user" \
+                --data-urlencode "password=$password" "$url" &
+        done
+        wait' sh "http://$KC:8080/realms/$REALM/protocol/openid-connect/token" "$client" "$secret" "$password" "$@"
+}
+
+# status USER-ID FIELD: one field of the admin console's brute-force status for that user.
+status() {
+    admin_get "/admin/realms/$REALM/attack-detection/brute-force/users/$1" | first_value "$2"
+}
+
 # first_string KEY: the first "KEY":"value" in the JSON on stdin.
 first_string() { grep -o "\"$1\":\"[^\"]*\"" | head -1 | sed 's/^"[^"]*":"//; s/"$//'; }
 # first_value KEY: the first "KEY":<number|true|false> in the JSON on stdin.
@@ -163,8 +192,14 @@ reset_counts() {
 #   relay-no-header             its runner's own address only
 #   shared-is-unknown           192.0.2.5
 #   source-limit                203.0.113.50
-#   parallel-two-addresses      198.51.100.32, 198.51.100.33
+#   parallel-two-addresses      198.51.100.32, 198.51.100.33 (both made familiar first)
+#   browser-flow-header-ignored 198.51.100.48, and its runner's own address
+#   public-relay-not-relay      203.0.113.120, 203.0.113.121, and its runner's own address
+#   pool-holds-under-burst      203.0.113.161-200 (40 strangers), 203.0.113.201
+#   spray-counts-under-burst    203.0.113.70
+#   pair-holds-under-burst      203.0.113.80
 #   detection-off               203.0.113.60
+# (203.0.113.20, .30 and .40 are kept for the console and event checks.)
 # Every check also runs curl from a container of its own, so the connection address is its own too.
 
 check_provider_active() {
@@ -291,20 +326,120 @@ check_source_limit() {
 }
 
 check_parallel_two_addresses() {
-    local name=parallel-two-addresses r out ok round
+    local name=parallel-two-addresses r out ok round code a
     start_runner parallel && reset_counts || { fail $name "setup failed"; return; }
     r=$RUNNER
-    local url="http://$KC:8080/realms/$REALM/protocol/openid-connect/token"
-    local form="grant_type=password&client_id=relay&client_secret=relay-secret&username=owner&password=right-password"
+    # Goal 5 is for the owner's familiar places: make both familiar first, one login each.
+    for a in 198.51.100.32 198.51.100.33; do
+        code=$(login "$r" relay owner right-password $a)
+        [ "$code" = 200 ] || { fail $name "setup: owner's familiar login from $a returned $code"; return; }
+    done
     ok=0
     for round in $(seq 1 20); do
-        out=$(docker exec "$r" sh -c '
-            curl -s -o /dev/null -w "%{http_code}\n" --max-time 60 -H "X-IRC-Client-Address: 198.51.100.32" -d "$2" "$1" &
-            curl -s -o /dev/null -w "%{http_code}\n" --max-time 60 -H "X-IRC-Client-Address: 198.51.100.33" -d "$2" "$1" &
-            wait' sh "$url" "$form")
+        out=$(burst "$r" relay right-password owner 198.51.100.32 owner 198.51.100.33)
         ok=$((ok + $(printf '%s\n' "$out" | grep -c '^200$')))
     done
-    [ "$ok" = 40 ] || { fail $name "expected all 40 parallel logins from 198.51.100.32/.33 to succeed, $ok did"; return; }
+    [ "$ok" = 40 ] || { fail $name "expected all 40 parallel logins from familiar 198.51.100.32/.33 to succeed, $ok did"; return; }
+    pass $name
+}
+
+check_browser_flow_header_ignored() {
+    local name=browser-flow-header-ignored r page action code i id failures
+    start_runner browser && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    id=$(user_id third)
+    # The real browser login, through a relay client that has the standard flow on: Keycloak puts
+    # that client in the context, but it never authenticated, so the header must not count.
+    page=$(docker exec "$r" curl -s --max-time 60 -c /tmp/cookies -b /tmp/cookies \
+        "http://$KC:8080/realms/$REALM/protocol/openid-connect/auth?client_id=relay-browser&response_type=code&scope=openid&redirect_uri=http%3A%2F%2F127.0.0.1%2Fircbf-callback")
+    for i in 1 2 3; do
+        action=$(printf '%s' "$page" | grep -o 'action="[^"]*"' | head -1 | sed 's/^action="//; s/"$//; s/&amp;/\&/g')
+        [ -n "$action" ] || { fail $name "no login form on the browser login page (before post $i)"; return; }
+        page=$(docker exec "$r" curl -s --max-time 60 -c /tmp/cookies -b /tmp/cookies \
+            -H "X-IRC-Client-Address: 198.51.100.48" \
+            --data-urlencode username=third --data-urlencode password=wrong-password "$action")
+    done
+    printf '%s' "$page" | grep -q 'action="' || { fail $name "the third wrong post did not return the login form"; return; }
+    code=$(login "$r" relay third right-password 198.51.100.48)
+    [ "$code" = 200 ] || { fail $name "expected the relay password grant with header 198.51.100.48 to log in (browser failures not counted under that address), got $code"; return; }
+    failures=$(status "$id" numFailures)
+    [ -n "$failures" ] && [ "$failures" -gt 0 ] || { fail $name "expected the browser failures counted (numFailures > 0), got '$failures'"; return; }
+    pass $name
+}
+
+check_public_relay_not_relay() {
+    local name=public-relay-not-relay r code i
+    start_runner public && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    # web is public and carries irc.relay=true: it never authenticates, so it is not a relay.
+    for i in 1 2 3; do
+        code=$(login "$r" web fourth wrong-password 203.0.113.120)
+        [ "$code" = 401 ] || { fail $name "wrong password $i (web, header 203.0.113.120) returned $code, expected 401"; return; }
+    done
+    code=$(login "$r" web fourth right-password 203.0.113.121)
+    [ "$code" = 401 ] || { fail $name "expected web + header 203.0.113.121 refused (all counted under the connection's address), got $code"; return; }
+    code=$(login "$r" relay fourth right-password 203.0.113.121)
+    [ "$code" = 200 ] || { fail $name "expected relay + header 203.0.113.121 to log in (only the connection's address is locked), got $code"; return; }
+    pass $name
+}
+
+check_pool_holds_under_burst() {
+    local name=pool-holds-under-burst r out i id failures code pairs=()
+    start_runner poolburst && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    id=$(user_id other)
+    for i in $(seq 161 200); do pairs+=(other "203.0.113.$i"); done
+    out=$(burst "$r" relay wrong-password "${pairs[@]}")
+    [ "$(printf '%s\n' "$out" | grep -c '^401$')" = 40 ] || { fail $name "expected 40 refusals or wrong-password answers, got: $(echo $out)"; return; }
+    failures=$(status "$id" numFailures)
+    [ -n "$failures" ] && [ "$failures" -ge 1 ] && [ "$failures" -le 9 ] \
+        || { fail $name "expected 1 <= numFailures <= 9 (the pool limit) after 40 parallel strangers, got '$failures'"; return; }
+    code=$(login "$r" relay other right-password 203.0.113.201)
+    if [ "$failures" = 9 ]; then
+        [ "$code" = 401 ] || { fail $name "the pool reached 9: expected a 41st stranger refused, got $code"; return; }
+    else
+        [ "$code" = 200 ] || { fail $name "the pool stayed at $failures: expected a 41st stranger to log in, got $code"; return; }
+    fi
+    echo "  ($name: $failures of 40 parallel failures counted)"
+    pass $name
+}
+
+check_spray_counts_under_burst() {
+    local name=spray-counts-under-burst r out wave code
+    start_runner spray && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    # 16 failures from one address, 4 per user: four waves, each the four users at once (each
+    # user's attempts are one at a time by design, so a wave is the most that can run together).
+    for wave in 1 2 3 4; do
+        out=$(burst "$r" relay wrong-password owner 203.0.113.70 other 203.0.113.70 third 203.0.113.70 fourth 203.0.113.70)
+        [ "$(printf '%s\n' "$out" | grep -c '^401$')" = 4 ] || { fail $name "wave $wave: expected 4 x 401, got: $(echo $out)"; return; }
+    done
+    code=$(login "$r" relay fifth right-password 203.0.113.70)
+    [ "$code" = 401 ] || { fail $name "expected 203.0.113.70 refused for fifth (source-limit=8 reached under parallel failures), got $code"; return; }
+    pass $name
+}
+
+check_pair_holds_under_burst() {
+    local name=pair-holds-under-burst r out wave id failures disabled code
+    start_runner pairburst && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    id=$(user_id third)
+    # 12 failures from one stranger address: four waves of three at once.
+    for wave in 1 2 3 4; do
+        out=$(burst "$r" relay wrong-password third 203.0.113.80 third 203.0.113.80 third 203.0.113.80)
+        [ "$(printf '%s\n' "$out" | grep -c '^401$')" = 3 ] || { fail $name "wave $wave: expected 3 x 401, got: $(echo $out)"; return; }
+    done
+    code=$(login "$r" relay third right-password 203.0.113.80)
+    [ "$code" = 401 ] || { fail $name "expected 203.0.113.80 refused (pair locked), got $code"; return; }
+    # Bound: exactly the pair limit. An attempt takes the user's slot before it reads any record,
+    # and the slot is freed only after the holder's failure is committed, so no attempt is let
+    # through on a stale count: counting stops at 3. (The pool counts the same failures.)
+    failures=$(status "$id" numFailures)
+    [ -n "$failures" ] && [ "$failures" -ge 1 ] && [ "$failures" -le 3 ] \
+        || { fail $name "expected 1 <= numFailures <= 3 (the pair limit, no overshoot), got '$failures'"; return; }
+    # The pool (<= 3 of 9) is open, so the console shows the user locked only through the pair lock.
+    disabled=$(status "$id" disabled)
+    [ "$disabled" = true ] || { fail $name "expected the console to show the pair lock (disabled true), got '$disabled'"; return; }
     pass $name
 }
 
@@ -337,7 +472,8 @@ check_detection_off() {
 }
 
 CHECKS="provider-active stranger-locked-owner-open pool-caps-spread nonrelay-header-ignored relay-no-header
-shared-is-unknown source-limit parallel-two-addresses detection-off"
+shared-is-unknown source-limit parallel-two-addresses browser-flow-header-ignored public-relay-not-relay
+pool-holds-under-burst spray-counts-under-burst pair-holds-under-burst detection-off"
 
 behaviour_layer() {
     local c found=0
@@ -356,13 +492,17 @@ behaviour_layer() {
 
     echo "building the provider for Keycloak $VERSION"
     CREATED+=("$RUN-build")
-    if ! docker run --name "$RUN-build" -v "$HOME/.m2":/root/.m2 -v "$HERE":/src:ro "$MAVEN_IMAGE" \
-            sh -c 'mkdir /w && cp -r /src/pom.xml /src/src /w/ && cd /w && mvn -q -B -DskipTests -Dkeycloak.version="$1" package \
-                   && cp target/keycloak-irc-brute-force-*.jar /provider.jar' sh "$VERSION"; then
+    # As the calling user, so nothing in ~/.m2 or the module becomes root's; the module is copied
+    # (pom.xml and src/ only) and built inside the container.
+    if ! docker run --name "$RUN-build" --user "$(id -u):$(id -g)" \
+            -v "$HOME/.m2":/var/maven/.m2 -e MAVEN_CONFIG=/var/maven/.m2 -v "$HERE":/src:ro "$MAVEN_IMAGE" \
+            sh -c 'mkdir /tmp/w && cp -r /src/pom.xml /src/src /tmp/w/ && cd /tmp/w \
+                   && mvn -q -B -Duser.home=/var/maven -DskipTests -Dkeycloak.version="$1" package \
+                   && cp target/keycloak-irc-brute-force-*.jar /tmp/provider.jar' sh "$VERSION"; then
         fail build "mvn package with -Dkeycloak.version=$VERSION failed (output above)"
         return
     fi
-    docker cp "$RUN-build:/provider.jar" "$TMP/irc-brute-force.jar" >/dev/null || { fail build "could not copy the jar out"; return; }
+    docker cp "$RUN-build:/tmp/provider.jar" "$TMP/irc-brute-force.jar" >/dev/null || { fail build "could not copy the jar out"; return; }
 
     echo "starting Keycloak $VERSION"
     CREATED+=("$KC")
