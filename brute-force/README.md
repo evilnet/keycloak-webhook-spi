@@ -52,18 +52,28 @@ To confirm it is active:
 - Server info (master realm, *Provider info*, or `GET /admin/serverinfo`) lists
   `bruteForceProtector` with two providers: `irc-brute-force` (order 100) and
   `default-brute-force-detector` (order 0). Keycloak uses the one with the highest order.
-- Keycloak warns once, during the build step, that the module uses an internal SPI. This is
-  expected:
+- Keycloak warns that the module uses an internal SPI. On 26.4.7 the warning appeared in the
+  output of `bin/kc.sh build`, and at start under `start-dev` (which builds as it starts); a
+  `start --optimized` after the build did not print it again. This is expected:
   ```
   KC-SERVICES0047: irc-brute-force (net.afternet.keycloak.bruteforce.IrcBruteForceProtectorFactory) is implementing the internal SPI bruteForceProtector. This SPI is internal and may change without notice
   ```
   "Internal" means Keycloak may change this interface in any release. That is why the version is
   pinned and checked before every upgrade.
 
-To remove it: delete the jar, run `bin/kc.sh build` if you use `--optimized`, and restart.
-Keycloak's own protector is back. The per-account counts this module left behind are Keycloak's
-own per-account records, so Keycloak's protector reads them as its counts; the console's *Unlock*
-clears them. Everything else the module stored expires by itself.
+To remove it:
+
+1. Delete the jar, run `bin/kc.sh build` if you use `--optimized`, and restart. Keycloak's own
+   protector is back.
+2. Right away, unlock all users in every realm with Brute Force Detection on: in the admin
+   console, *Users*, the ⋮ menu in the toolbar, *Unlock all users*; or
+   `DELETE /admin/realms/<realm>/attack-detection/brute-force/users`. The module's count of all
+   strangers per account is kept in Keycloak's own per-account record, and goes up to Max Login
+   Failures × `pool-factor` (9 with the defaults). Keycloak's own protector reads that record as
+   its count against Max Login Failures alone (3), so accounts with strangers' failures can read
+   as locked the moment it is back.
+
+Everything else the module stored expires by itself.
 
 ## Settings
 
@@ -78,7 +88,7 @@ becomes `_`), or in `conf/keycloak.conf` as `spi-brute-force-protector--irc-brut
 | `familiar-ttl` | `2592000` (30 days) | Seconds an address stays familiar after the owner's last successful login from it. `0`: nothing is ever familiar. | 0 to 2147483647 |
 | `source-limit` | `30` | Failures from one address across all accounts, per `source-window`, before that address is refused for every account it is not familiar to. `0` turns this off. | 0 to 1000000 |
 | `source-window` | `600` (10 minutes) | The window for `source-limit`, in seconds. | 1 to 2147483647 |
-| `ipv6-prefix` | `64` | An IPv6 address counts as its first this many bits (its /64). | 1 to 128 |
+| `ipv6-prefix` | `64` | An IPv6 address counts as its first this many bits (by default, its /64). | 1 to 128 |
 
 An IPv4 address written as IPv6 (`::ffff:192.0.2.1`) counts as the IPv4 address.
 
@@ -168,11 +178,12 @@ is harmless without this module; it must be replace before the jar goes in.
 - **Lock status and unlock.** The user's page in the admin console shows the user as temporarily
   locked when strangers' failures have locked the account for strangers, or when any address is
   locked for that user. *Unlock* (or `DELETE /admin/realms/<realm>/attack-detection/brute-force/users/<user id>`)
-  releases all of it for that user. *Unlock all users* releases everyone.
+  releases all of it for that user. *Unlock all users* (*Users*, the ⋮ menu in the toolbar)
+  releases everyone.
 - **Events.** With user events saved and `USER_DISABLED_BY_TEMPORARY_LOCKOUT` among the saved
   types, each lock is an event of that type whose `ipAddress` is the end user's address (for IRC
-  logins, from the relay's header; an IPv6 address shows as its prefix in hex followed by `/64`)
-  and whose details say which count locked: `irc_bf_record` = `pair` (one address for one
+  logins, from the relay's header; an IPv6 address shows as its prefix in hex followed by
+  `/<ipv6-prefix>`, `/64` by default) and whose details say which count locked: `irc_bf_record` = `pair` (one address for one
   account), `pool` (all strangers for one account) or `source` (one address across accounts),
   with `num_failures` and `not_before`. Keycloak's own `LOGIN_ERROR` events still show the relay's
   address for IRC logins.
@@ -204,11 +215,14 @@ The module uses an internal Keycloak interface, so:
    ```sh
    brute-force/check-keycloak.sh <new version>
    ```
-   It needs Docker and network access (Maven Central and quay.io), takes three to four minutes, and
+   It needs Docker and network access to Docker Hub (the images `maven:3.9-eclipse-temurin-21`
+   and `curlimages/curl:8.11.0`), quay.io (`quay.io/keycloak/keycloak:<new version>`) and Maven
+   Central (that version's Keycloak jars and Maven's plugins). It takes three to four minutes and
    cleans up after itself: everything it creates is named `ircbf-check-<random>-…`, it publishes
    no port and touches no other container.
 3. Exit status 0: build the jar with `-Dkeycloak.version=<new version>` and install it with the
-   new Keycloak. Anything else: do not upgrade yet.
+   new Keycloak. Anything else: do not upgrade yet, and follow
+   [When a run fails](#when-a-run-fails).
 
 What the two layers do:
 
@@ -224,56 +238,90 @@ What the two layers do:
   shows and releases locks, parallel logins, and so on. Run it alone with `--behaviour`; one check
   with `--only <check name>`.
 
-What a failure means:
+What the FAIL lines mean:
 
 - `FAIL build` or `FAIL interface build`: the module does not compile, or its unit tests fail,
-  against that version. The module must be changed for it.
-- `FAIL interface <class>` followed by a diff: Keycloak changed a type the module relies on. The
-  line after `FAIL` says what the module uses it for. Read the diff. If the change touches a
-  method the module calls, or adds a method to `BruteForceProtector` (a new method with a default
-  body would compile and silently run Keycloak's behaviour instead of the module's), the module
-  must be changed. If not (another method was added or changed), the module is unaffected.
+  against that version.
+- `FAIL interface <type>` followed by a diff: Keycloak changed a type the module relies on. The
+  text after the type says what the module uses it for.
 - `FAIL interface TokenEndpoint...` or `FAIL interface AttackDetectionResource...`: Keycloak no
-  longer calls things the way the module's trust rules assume. The module must be re-examined.
+  longer calls things the way the module's trust rules assume.
 - `FAIL <check name>`: the module behaves differently on that version. The message says what was
-  expected and what happened. The module must be fixed.
+  expected and what happened.
 
-A worked example, from the run of 2026-12-04 against the baseline taken from 26.4.7:
+### When a run fails
+
+Do not upgrade Keycloak until a run on the new version exits 0. When a run fails, go through
+these steps in order:
+
+1. Any `FAIL build`, `FAIL interface build`, `FAIL interface TokenEndpoint...`,
+   `FAIL interface AttackDetectionResource...` or `FAIL <check name>`: stop. This goes to a
+   developer; nothing here can be accepted.
+2. `FAIL interface` for `BruteForceProtector`, `BruteForceProtectorFactory`,
+   `UserLoginFailureModel`, `UserLoginFailureProvider` or `SingleUseObjectProvider`: stop. This
+   goes to a developer, even when the module does not call the changed method and even when
+   every behaviour check passes. These types are how Keycloak calls the module, or they hold the
+   module's counts, and Keycloak itself may call what changed.
+3. `FAIL interface` for any other type: you may accept it only if both of these hold.
+   1. No line the diff adds or removes is a member the module calls. Of the members in the
+      baseline files, the module calls exactly these:
+
+      | Type | Members the module calls |
+      |---|---|
+      | `RealmModel` | `isBruteForceProtected`, `isPermanentLockout`, `getFailureFactor`, `getWaitIncrementSeconds`, `getMaxFailureWaitSeconds`, `getQuickLoginCheckMilliSeconds`, `getMinimumQuickLoginWaitSeconds`, `getMaxDeltaTimeSeconds`, `getBruteForceStrategy` |
+      | `KeycloakModelUtils` | `runJobInTransaction(KeycloakSessionFactory, KeycloakContext, KeycloakSessionTask)` |
+      | `EventBuilder` | the constructor `EventBuilder(RealmModel, KeycloakSession)`, `event(EventType)`, `ipAddress(String)`, `user(String)`, `detail(String, String)`, `success()` |
+      | `EventType` | `USER_DISABLED_BY_TEMPORARY_LOCKOUT` |
+      | `Details` | `REASON`, `NUM_FAILURES`, `NOT_BEFORE` |
+      | `KeycloakTransactionManager` | `enlistAfterCompletion` |
+      | `AbstractKeycloakTransaction` | `commitImpl`, `rollbackImpl` (the module overrides them) |
+      | `KeycloakContext` | `getClient()`, `getAuthenticationSession()`, `getRequestHeaders()`, `getConnection()`, `getUri()` (no argument), `getHttpRequest()` |
+      | `KeycloakUriInfo` | `getPath()` (no argument) |
+      | `HttpRequest` | `getDecodedFormParameters()` |
+      | `ClientConnection` | `getRemoteAddr()` |
+      | `Time` | `currentTimeMillis()` |
+      | `BruteForceProtectorSpi` | none (Keycloak takes the option names and the warning from it; the behaviour layer's `provider-active` shows a change there) |
+      | `RealmRepresentation$BruteForceStrategy` | every value: the module reads any value other than `MULTIPLE` as linear, so any change touches it |
+
+      The baseline files of the filtered types hold only members whose names the module uses,
+      so most lines you see are in this table; other overloads and setters that share a name
+      are not.
+   2. Every behaviour check in the same run printed `PASS` (the run with no layer flag runs
+      both layers; the behaviour layer runs even when the interface layer fails).
+4. If both hold, accept and re-check:
+   ```sh
+   brute-force/check-keycloak.sh --interface --accept <new version>
+   git diff brute-force/check/baseline     # only the change you just read
+   brute-force/check-keycloak.sh <new version>
+   ```
+   If that last run exits 0, commit the new baseline and go ahead with the upgrade. If not, throw
+   the baseline away (`git checkout brute-force/check/baseline`) and send it to a developer.
+5. In any doubt, send it to a developer. `--accept` never writes anything when the module does
+   not build against that version or a bytecode fact fails.
+
+A worked example, from the runs of 2026-12-04 against the baseline taken from 26.4.7 (interface
+layer only):
 
 - `--interface 26.0.0`: exit 1. `FAIL interface build`: the module does not compile, because
-  26.0.0 has no `RealmModel.getBruteForceStrategy()` (the linear or multiple choice). The diffs say
-  the same: `FAIL interface org.keycloak.models.RealmModel` shows the strategy's getter and setter
-  missing, and `RealmRepresentation$BruteForceStrategy` does not exist. `FAIL interface
+  26.0.0 has no `RealmModel.getBruteForceStrategy()` (the linear or multiple choice). Step 1: a
+  developer's. The diffs agree: `FAIL interface org.keycloak.models.RealmModel` shows the
+  strategy's getter and setter missing (the getter is in the table: not acceptable), and
+  `RealmRepresentation$BruteForceStrategy` does not exist. `FAIL interface
   org.keycloak.models.utils.KeycloakModelUtils` shows one overload of
-  `runJobInTransactionWithResult` taking a `boolean` where 26.4.7 takes a `String`; the module
-  does not call that one, so on its own that difference would be harmless. Verdict: 26.0.0 is
-  older than this module supports.
+  `runJobInTransactionWithResult` taking a `boolean` where 26.4.7 takes a `String`; that member
+  is not in the table, so on its own, with every behaviour check passing, step 3 would allow
+  accepting it. Verdict: 26.0.0 is older than this module supports.
 - `--interface 26.8.2` (the newest 26.x on that date): exit 1. `FAIL interface build` and
   `FAIL interface org.keycloak.services.managers.BruteForceProtector`: `failedLogin` and
-  `successfulLogin` take an extra `Set<String>` argument, so the module must be changed before it
-  can run on 26.8. The same run shows `UserLoginFailureModel` with new counters for
-  second-factor failures (`getNumSecondaryAuthFailures`, `incrementSecondaryAuthFailures`,
-  `clearPrimaryAndSecondaryAuthFailures`) and `UserLoginFailureProvider` with a new default
-  method `updateWithLatestRealmSettings`. The module does not call them, but they live in the
-  per-account record that holds the module's strangers' count, so whoever ports the module has to
-  look at how they interact. `ClientConnection.getRemoteAddr` became a default method, which
-  does not affect the module. Both bytecode facts still held. Verdict: do not upgrade to 26.8
-  until the module is ported.
-
-`--accept` is right only after you have read the interface diff and decided the module is
-unaffected by it. Then:
-
-```sh
-brute-force/check-keycloak.sh --interface --accept <new version>
-git diff brute-force/check/baseline     # the change you just read, nothing else
-brute-force/check-keycloak.sh <new version>
-```
-
-If that last run passes, commit the new baseline; if not, throw it away (`git checkout
-brute-force/check/baseline`). `--accept` writes nothing when the module does not build against
-that version or a bytecode fact fails: those are never accepted. It is wrong when the diff touches
-something the module calls, when the behaviour layer fails, or to make a failure go away without
-reading it: the baseline is the record of what has been checked.
+  `successfulLogin` take an extra `Set<String>` argument (steps 1 and 2). `UserLoginFailureModel`
+  has new counters for second-factor failures (`getNumSecondaryAuthFailures`,
+  `incrementSecondaryAuthFailures`, `clearPrimaryAndSecondaryAuthFailures`) and
+  `UserLoginFailureProvider` a new default method `updateWithLatestRealmSettings`. The module
+  does not call them, but step 2 sends them to a developer anyway: they live in the per-account
+  record that holds the module's strangers' count, and Keycloak may call them itself.
+  `ClientConnection.getRemoteAddr()` became a default method; it is in the table, so step 3 does
+  not allow accepting it either (a developer would find it harmless). Both bytecode facts still
+  held. Verdict: do not upgrade to 26.8 until a developer has ported the module.
 
 ## Clusters
 
