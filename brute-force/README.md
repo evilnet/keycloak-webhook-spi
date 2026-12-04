@@ -1,0 +1,285 @@
+# keycloak-irc-brute-force
+
+A replacement for Keycloak's brute-force protector that counts failed password logins by where
+they came from, so that strangers' failures do not lock an account's owner out.
+
+## What it does
+
+- Keycloak's own protector counts failures per account. Anyone who knows an account name can lock
+  its owner out, and every IRC login reaches Keycloak from the IRC server's address.
+- This module counts per account **and place**. A place where the owner logged in during the last
+  30 days is "familiar" and stays open whatever strangers do. Strangers are stopped one address at
+  a time, all strangers together per account at a higher limit, and one address guessing across
+  many accounts at a limit of its own.
+- For IRC logins the place is the end user's address, sent by the IRC server (X3, the fork ircd)
+  in a header that Keycloak believes only from a client you mark as a relay.
+
+What it does not do:
+
+- It never disables an account. A lock is always temporary.
+- Permanent lockout is not applied, even when the realm asks for it (see
+  [Realm settings](#realm-settings)).
+- A relay login without an address (an older X3 or ircd, or one that has no address to send) is
+  counted per account only, never under the relay's own address.
+
+## Install
+
+Build the jar for the exact Keycloak version you run (Docker is the only requirement). From this
+directory:
+
+```sh
+mkdir -p ~/.m2
+docker run --rm --user "$(id -u):$(id -g)" -v "$HOME/.m2":/var/maven/.m2 -e MAVEN_CONFIG=/var/maven/.m2 \
+    -v "$PWD":/w -w /w maven:3.9-eclipse-temurin-21 \
+    mvn -q -Duser.home=/var/maven -Dkeycloak.version=26.4.7 package
+```
+
+The jar is `target/keycloak-irc-brute-force-1.0.0-SNAPSHOT.jar`. Before building for a version
+other than 26.4.7, run the [upgrade check](#upgrading-keycloak) for it.
+
+1. Copy the jar into Keycloak's `providers/` directory, next to the existing
+   `keycloak-webhook-spi` jar.
+2. If you start Keycloak with `start --optimized`, run `bin/kc.sh build` first. A plain `start`
+   rebuilds by itself.
+3. Restart Keycloak.
+
+To confirm it is active:
+
+- The start-up log has the module's settings line:
+  ```
+  INFO  [net.afternet.keycloak.bruteforce.IrcBruteForceProtectorFactory] (main) irc-brute-force: settings shared-addresses=(none) pool-factor=3 familiar-ttl=2592000 source-limit=30 source-window=600 ipv6-prefix=64
+  ```
+- Server info (master realm, *Provider info*, or `GET /admin/serverinfo`) lists
+  `bruteForceProtector` with two providers: `irc-brute-force` (order 100) and
+  `default-brute-force-detector` (order 0). Keycloak uses the one with the highest order.
+- Keycloak warns once, during the build step, that the module uses an internal SPI. This is
+  expected:
+  ```
+  KC-SERVICES0047: irc-brute-force (net.afternet.keycloak.bruteforce.IrcBruteForceProtectorFactory) is implementing the internal SPI bruteForceProtector. This SPI is internal and may change without notice
+  ```
+  "Internal" means Keycloak may change this interface in any release. That is why the version is
+  pinned and checked before every upgrade.
+
+To remove it: delete the jar, run `bin/kc.sh build` if you use `--optimized`, and restart.
+Keycloak's own protector is back. The per-account counts this module left behind are Keycloak's
+own per-account records, so Keycloak's protector reads them as its counts; the console's *Unlock*
+clears them. Everything else the module stored expires by itself.
+
+## Settings
+
+Set on the command line as `--spi-brute-force-protector--irc-brute-force--<name>=<value>`, or in
+the environment as `KC_SPI_BRUTE_FORCE_PROTECTOR__IRC_BRUTE_FORCE__<NAME>` (upper case, `-`
+becomes `_`), or in `conf/keycloak.conf` as `spi-brute-force-protector--irc-brute-force--<name>=<value>`.
+
+| Name | Default | Meaning | Allowed |
+|---|---|---|---|
+| `shared-addresses` | empty | Addresses many people share, as comma-separated CIDRs (see [Shared addresses](#shared-addresses)). | IPv4 or IPv6 CIDRs |
+| `pool-factor` | `3` | The per-account limit for all strangers together is Max Login Failures × this. | 1 to 1000 |
+| `familiar-ttl` | `2592000` (30 days) | Seconds an address stays familiar after the owner's last successful login from it. `0`: nothing is ever familiar. | 0 to 2147483647 |
+| `source-limit` | `30` | Failures from one address across all accounts, per `source-window`, before that address is refused for every account it is not familiar to. `0` turns this off. | 0 to 1000000 |
+| `source-window` | `600` (10 minutes) | The window for `source-limit`, in seconds. | 1 to 2147483647 |
+| `ipv6-prefix` | `64` | An IPv6 address counts as its first this many bits (its /64). | 1 to 128 |
+
+An IPv4 address written as IPv6 (`::ffff:192.0.2.1`) counts as the IPv4 address.
+
+An invalid value stops Keycloak at start, with an error naming the setting both as you typed it
+and as Keycloak passes it to the module:
+
+```
+ERROR: irc-brute-force: pool-factor=0 (poolFactor): must be at least 1
+```
+
+## Realm settings
+
+The module acts only in realms with Brute Force Detection on, and uses that realm's settings
+(Realm settings, Security defenses, Brute force detection). They now apply **per place**, not
+per account:
+
+| Realm setting | Under this module |
+|---|---|
+| Max login failures | Failures from one address for one account before that address is locked for that account. The per-account limit for all strangers together is this × `pool-factor` (3 and 9 with the defaults). |
+| Wait increment, Max wait, Failure reset time, Quick login check milliseconds, Minimum quick login wait, the linear or multiple strategy | As in Keycloak, applied to each address's count and to the strangers' count separately. |
+| Brute force mode "Lockout permanently" (or "...after temporary lockout") | Not applied: the temporary rules above apply instead, and the log says so once per realm: `irc-brute-force: realm <name> has Permanent Lockout on; this provider never disables a user and applies its temporary lockout rules only`. |
+| Max temporary lockouts | Not used. |
+
+Accounts disabled by Keycloak's permanent lockout before the module was installed stay disabled,
+and are shown and re-enabled as before.
+
+The limit for one address across accounts is not a realm setting: it is `source-limit` per
+`source-window`.
+
+## Relay clients
+
+A relay is a Keycloak client that sends logins on behalf of IRC users: the client X3 uses and the
+clients the fork ircds use.
+
+- Give each relay client the attribute `irc.relay` = `true`. The admin console does not show
+  custom client attributes; set it with `kcadm.sh`:
+  ```sh
+  kcadm.sh update clients/<client uuid> -r <realm> -s 'attributes."irc.relay"=true'
+  ```
+- The relay sends the end user's address in the header `X-IRC-Client-Address`, as one IPv4 or IPv6
+  address. A missing or unreadable header means "address unknown": that login counts per account
+  only.
+- The header is believed only on the password grant (`grant_type=password`) at the realm's token
+  endpoint (`/realms/<realm>/protocol/openid-connect/token`), from a confidential client that
+  authenticated in that request (with its secret), that is not bearer-only and that has
+  `irc.relay` = `true`. Anywhere else the header is ignored and the login counts under the
+  connection's own address, as for any web login. The first time a client sends the header where
+  it is ignored, the module logs it at debug level, naming the client (seen with
+  `--log-level=INFO,net.afternet.keycloak.bruteforce:debug`).
+- A relay client needs only *Direct access grants*. Turn *Standard flow*, *Implicit flow* and
+  *OAuth 2.0 Device Authorization Grant* off.
+
+## Shared addresses
+
+At some addresses many people log in from one address: IRCCloud, ZNC and other bouncer hosts,
+carrier-grade NAT, universities, Tor exits. A stranger there sits at the owner's familiar
+address, and one address's count would collect everyone's typos. List those ranges in
+`shared-addresses`. A login from a listed address counts as "address unknown": per account only,
+at the higher limit, with no per-address count and no familiar mark.
+
+X3 has a matching list, `keycloak_fail_shared_sources` in its config, so that X3's own
+per-address limit skips the same addresses. The two lists are kept the same by hand.
+
+## The reverse proxy in front of Keycloak
+
+For web logins the module counts the address Keycloak sees. Before installing the jar, make sure
+that address is the real client's:
+
+- [ ] Keycloak trusts the proxy's forwarding headers (`proxy-headers=xforwarded`, or `forwarded`
+      if your proxy sends `Forwarded`). If your Keycloak version has `proxy-trusted-addresses`,
+      set it to the proxy's address.
+- [ ] The internet-facing proxy **replaces** `X-Forwarded-For` with the address it sees. In nginx:
+      `proxy_set_header X-Forwarded-For $remote_addr;` and not `$proxy_add_x_forwarded_for`.
+- [ ] Keycloak's `hostname` is set to a fixed value.
+- [ ] Check: log in on the web, then look at that user's *Sessions* tab in the admin console. It
+      must show your real public address, not the proxy's.
+
+Why replace and not append: with append, the client's own `X-Forwarded-For` text comes first, and
+Keycloak takes the first entry (checked on 26.4.7: a request carrying
+`X-Forwarded-For: 203.0.113.91, 203.0.113.92` is counted under 203.0.113.91). So a web client
+chooses the address it is counted under. It could then pose as the owner's familiar address, or
+make up a new address for every guess and get past the per-address and per-source limits. Append
+is harmless without this module; it must be replace before the jar goes in.
+
+## What an admin sees
+
+- **Lock status and unlock.** The user's page in the admin console shows the user as temporarily
+  locked when strangers' failures have locked the account for strangers, or when any address is
+  locked for that user. *Unlock* (or `DELETE /admin/realms/<realm>/attack-detection/brute-force/users/<user id>`)
+  releases all of it for that user. *Unlock all users* releases everyone.
+- **Events.** With user events saved and `USER_DISABLED_BY_TEMPORARY_LOCKOUT` among the saved
+  types, each lock is an event of that type whose `ipAddress` is the end user's address (for IRC
+  logins, from the relay's header; an IPv6 address shows as its prefix in hex followed by `/64`)
+  and whose details say which count locked: `irc_bf_record` = `pair` (one address for one
+  account), `pool` (all strangers for one account) or `source` (one address across accounts),
+  with `num_failures` and `not_before`. Keycloak's own `LOGIN_ERROR` events still show the relay's
+  address for IRC logins.
+- **Log.** Each refused login is logged at info level:
+  `irc-brute-force: refused user=<id> source=<address> record=<pair|pool|source|in-flight> client=<client id>`.
+- **Source locks** (one address across accounts) have no manual release. They end by themselves
+  `source-window` after that address's first counted failure.
+- One known edge: an unlock that happens while a failed login for that user is being recorded may
+  not take. If the user still shows as locked, click *Unlock* again.
+
+## Logins at the same moment
+
+Keycloak's own protector refuses a second login for an account while one is being checked. This
+module does that only where it must:
+
+- Logins from familiar addresses run in parallel freely; two from the same address go one at a
+  time.
+- First-time logins for one account go one at a time, and so do first-time logins from one
+  address (across accounts). A login that arrives while another is being checked is refused like
+  a wrong password, nothing is counted, and it succeeds on retry.
+
+## Upgrading Keycloak
+
+The module uses an internal Keycloak interface, so:
+
+1. Pin prod Keycloak to an exact version (image tag or install), so no restart brings in a
+   version nobody checked.
+2. Before an upgrade, run, from the repository root:
+   ```sh
+   brute-force/check-keycloak.sh <new version>
+   ```
+   It needs Docker and network access (Maven Central and quay.io), takes three to four minutes, and
+   cleans up after itself: everything it creates is named `ircbf-check-<random>-…`, it publishes
+   no port and touches no other container.
+3. Exit status 0: build the jar with `-Dkeycloak.version=<new version>` and install it with the
+   new Keycloak. Anything else: do not upgrade yet.
+
+What the two layers do:
+
+- **Interface** (no server). Builds and unit-tests the module against that version's jars, so a
+  changed or removed method fails to compile. Then compares the signatures of the Keycloak types
+  the module relies on with a baseline kept in `check/baseline/`, and reads that version's
+  bytecode for two facts no signature shows: the token endpoint authenticates the client before
+  it handles the grant, and the console's unlock removes the per-user record directly. Run it
+  alone with `--interface`.
+- **Behaviour** (a real server). Starts that version's official image with the jar and drives
+  logins and the admin API through every rule in this README: the owner at a familiar address
+  stays open while strangers are locked, relay headers count only where they should, the console
+  shows and releases locks, parallel logins, and so on. Run it alone with `--behaviour`; one check
+  with `--only <check name>`.
+
+What a failure means:
+
+- `FAIL build` or `FAIL interface build`: the module does not compile, or its unit tests fail,
+  against that version. The module must be changed for it.
+- `FAIL interface <class>` followed by a diff: Keycloak changed a type the module relies on. The
+  line after `FAIL` says what the module uses it for. Read the diff. If the change touches a
+  method the module calls, or adds a method to `BruteForceProtector` (a new method with a default
+  body would compile and silently run Keycloak's behaviour instead of the module's), the module
+  must be changed. If not (another method was added or changed), the module is unaffected.
+- `FAIL interface TokenEndpoint...` or `FAIL interface AttackDetectionResource...`: Keycloak no
+  longer calls things the way the module's trust rules assume. The module must be re-examined.
+- `FAIL <check name>`: the module behaves differently on that version. The message says what was
+  expected and what happened. The module must be fixed.
+
+A worked example, from the run of 2026-12-04 against the baseline taken from 26.4.7:
+
+- `--interface 26.0.0`: exit 1. `FAIL interface build`: the module does not compile, because
+  26.0.0 has no `RealmModel.getBruteForceStrategy()` (the linear or multiple choice). The diffs say
+  the same: `FAIL interface org.keycloak.models.RealmModel` shows the strategy's getter and setter
+  missing, and `RealmRepresentation$BruteForceStrategy` does not exist. `FAIL interface
+  org.keycloak.models.utils.KeycloakModelUtils` shows one overload of
+  `runJobInTransactionWithResult` taking a `boolean` where 26.4.7 takes a `String`; the module
+  does not call that one, so on its own that difference would be harmless. Verdict: 26.0.0 is
+  older than this module supports.
+- `--interface 26.8.2` (the newest 26.x on that date): exit 1. `FAIL interface build` and
+  `FAIL interface org.keycloak.services.managers.BruteForceProtector`: `failedLogin` and
+  `successfulLogin` take an extra `Set<String>` argument, so the module must be changed before it
+  can run on 26.8. The same run shows `UserLoginFailureModel` with new counters for
+  second-factor failures (`getNumSecondaryAuthFailures`, `incrementSecondaryAuthFailures`,
+  `clearPrimaryAndSecondaryAuthFailures`) and `UserLoginFailureProvider` with a new default
+  method `updateWithLatestRealmSettings`. The module does not call them, but they live in the
+  per-account record that holds the module's strangers' count, so whoever ports the module has to
+  look at how they interact. `ClientConnection.getRemoteAddr` became a default method, which
+  does not affect the module. Both bytecode facts still held. Verdict: do not upgrade to 26.8
+  until the module is ported.
+
+`--accept` is right only after you have read the interface diff and decided the module is
+unaffected by it. Then:
+
+```sh
+brute-force/check-keycloak.sh --interface --accept <new version>
+git diff brute-force/check/baseline     # the change you just read, nothing else
+brute-force/check-keycloak.sh <new version>
+```
+
+If that last run passes, commit the new baseline; if not, throw it away (`git checkout
+brute-force/check/baseline`). `--accept` writes nothing when the module does not build against
+that version or a bytecode fact fails: those are never accepted. It is wrong when the diff touches
+something the module calls, when the behaviour layer fails, or to make a failure go away without
+reading it: the baseline is the record of what has been checked.
+
+## Clusters
+
+The module keeps its counts in Keycloak's clustered caches (the per-account record, and
+Keycloak's single-use object store), so every node sees them. The same-moment guard and the
+locks that keep two updates of one count apart are per node, as Keycloak's own guard is. Two
+nodes updating the same count at the same moment can lose one of the two updates, so across
+nodes a limit can be passed by a few attempts. On a single node, a restart forgets every count
+and every familiar address (owners count as strangers until their next successful login).
