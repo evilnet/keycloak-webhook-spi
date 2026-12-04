@@ -82,7 +82,7 @@ final class RecordStore {
 
     /** Writes {@code after}, which {@link LockoutMath#fail} computed from {@code before}, into the per-user record. */
     static void storePool(UserLoginFailureModel m, Counter before, Counter after) {
-        if (after.failures() != before.failures() + 1) {
+        if (Rules.poolResets(before, after)) {
             // Failure Reset Time passed: the count starts again (Keycloak's own clearFailures()).
             String ip = m.getLastIPFailure();
             m.clearFailures();

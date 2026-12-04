@@ -1,0 +1,156 @@
+package net.afternet.keycloak.bruteforce;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import org.junit.jupiter.api.Test;
+
+class RulesTest {
+    static final long NOW = 1_000_000_000_000L;
+    static final long NOW_S = NOW / 1000;
+    static final LockSettings REALM = new LockSettings(3, 60, 900, 1, 60, 43200, true);
+    static final Source A = new Source(true, "203.0.113.7");
+    static final Source B = new Source(true, "203.0.113.8");
+
+    // ---- generation
+
+    @Test
+    void keepsTheIndexWhenRecordAndIndexExist() {
+        Index i = new Index("g1", NOW_S + 60);
+        assertSame(i, Rules.indexForFailure(i, true, () -> "new"));
+    }
+
+    @Test
+    void newGenerationWhenTheUserRecordIsMissing() {
+        // an admin cleared the user: every earlier pair lock goes stale, and the latest lock end too
+        assertEquals(new Index("new", 0), Rules.indexForFailure(new Index("g1", NOW_S + 60), false, () -> "new"));
+    }
+
+    @Test
+    void newGenerationWhenTheIndexIsMissing() {
+        assertEquals(new Index("new", 0), Rules.indexForFailure(null, true, () -> "new"));
+        assertEquals(new Index("new", 0), Rules.indexForFailure(null, false, () -> "new"));
+    }
+
+    @Test
+    void pairUnderAnotherGenerationCountsAsNone() {
+        Counter c = new Counter(2, NOW - 1000, 0);
+        Index i = new Index("g1", 0);
+        assertEquals(c, Rules.currentPair(c, "g1", i));
+        assertEquals(Counter.NONE, Rules.currentPair(c, "g0", i));
+        assertEquals(Counter.NONE, Rules.currentPair(c, null, i));
+        assertEquals(Counter.NONE, Rules.currentPair(null, "g1", i));
+        assertEquals(Counter.NONE, Rules.currentPair(c, "g1", null));
+    }
+
+    // ---- did this failure lock the record
+
+    @Test
+    void locksOnlyWhenANewLockStarts() {
+        Counter before = new Counter(2, NOW - 1000, 0);
+        Counter locked = new Counter(3, NOW, NOW_S + 60);
+        assertTrue(Rules.locks(before, locked, NOW));
+        assertFalse(Rules.locks(before, new Counter(3, NOW, 0), NOW)); // no wait
+        assertFalse(Rules.locks(locked, locked, NOW)); // same lock end: nothing new
+        assertFalse(Rules.locks(before, new Counter(3, NOW, NOW_S - 1), NOW)); // already over
+        assertTrue(Rules.locks(locked, new Counter(4, NOW, NOW_S + 120), NOW)); // extended
+    }
+
+    @Test
+    void windowLocksOnTheCrossing() {
+        Window seven = new Window(7, NOW - 1000);
+        Window eight = new Window(8, NOW - 1000);
+        assertTrue(Rules.windowLocks(seven, eight, 8, 600, NOW));
+        assertFalse(Rules.windowLocks(eight, new Window(9, NOW - 1000), 8, 600, NOW));
+        assertFalse(Rules.windowLocks(new Window(6, NOW - 1000), seven, 8, 600, NOW));
+        assertFalse(Rules.windowLocks(seven, eight, 0, 600, NOW)); // off
+    }
+
+    // ---- lifespans: the index outlives every pair lock written under it
+
+    @Test
+    void pairLivesForTheResetTimeOrUntilItsLockEnds() {
+        assertEquals(43200, Rules.pairLifespan(REALM, new Counter(1, NOW, 0), NOW));
+        LockSettings shortReset = new LockSettings(3, 60, 900, 1, 60, 30, true);
+        assertEquals(900, Rules.pairLifespan(shortReset, new Counter(3, NOW, NOW_S + 900), NOW));
+        LockSettings noReset = new LockSettings(3, 60, 900, 1, 60, 0, true);
+        assertEquals(1, Rules.pairLifespan(noReset, new Counter(1, NOW, 0), NOW)); // never 0
+    }
+
+    @Test
+    void indexRaisedByAPairLockAndNeverLowered() {
+        Index i = new Index("g1", NOW_S + 100);
+        assertEquals(new Index("g1", NOW_S + 900), Rules.raise(i, new Counter(3, NOW, NOW_S + 900), NOW));
+        assertSame(i, Rules.raise(i, new Counter(3, NOW, NOW_S + 50), NOW));
+        assertSame(i, Rules.raise(i, new Counter(1, NOW, 0), NOW));
+    }
+
+    @Test
+    void indexLifespanCoversTheLatestLockAndThePairJustWritten() {
+        LockSettings shortReset = new LockSettings(3, 60, 900, 1, 60, 30, true);
+        assertEquals(30, Rules.indexLifespan(shortReset, new Index("g", 0), 0, NOW));
+        assertEquals(500, Rules.indexLifespan(shortReset, new Index("g", NOW_S + 500), 0, NOW));
+        assertEquals(700, Rules.indexLifespan(shortReset, new Index("g", NOW_S + 500), 700, NOW));
+        LockSettings noReset = new LockSettings(3, 60, 900, 1, 60, 0, true);
+        assertEquals(1, Rules.indexLifespan(noReset, new Index("g", 0), 0, NOW));
+        // whatever pair was just written, the index lives at least as long
+        Counter after = new Counter(3, NOW, NOW_S + 900);
+        long pair = Rules.pairLifespan(shortReset, after, NOW);
+        assertTrue(Rules.indexLifespan(shortReset, Rules.raise(new Index("g", 0), after, NOW), pair, NOW) >= pair);
+    }
+
+    // ---- the pool in Keycloak's per-user record
+
+    @Test
+    void poolResetsWhenTheCountStartsAgain() {
+        Counter before = new Counter(5, NOW - 50_000_000L, 0);
+        Counter after = LockoutMath.fail(before, REALM.times(3), NOW); // past Failure Reset Time
+        assertEquals(1, after.failures());
+        assertTrue(Rules.poolResets(before, after));
+        Counter next = LockoutMath.fail(new Counter(5, NOW - 1000, 0), REALM.times(3), NOW);
+        assertFalse(Rules.poolResets(new Counter(5, NOW - 1000, 0), next));
+        assertFalse(Rules.poolResets(Counter.NONE, LockoutMath.fail(Counter.NONE, REALM, NOW)));
+    }
+
+    // ---- the same-moment guard
+
+    @Test
+    void slotPerUserForEverySourceThatCountsOnThePool() {
+        String ua = Rules.slotKey("r1", "u1", A, false);
+        assertEquals(ua, Rules.slotKey("r1", "u1", B, false));
+        assertEquals(ua, Rules.slotKey("r1", "u1", Source.UNKNOWN, false));
+        assertEquals(ua, Rules.slotKey("r1", "u1", Source.UNKNOWN, true));
+        assertNotEquals(ua, Rules.slotKey("r1", "u2", A, false));
+    }
+
+    @Test
+    void slotPerPairForAFamiliarSource() {
+        String fa = Rules.slotKey("r1", "u1", A, true);
+        assertNotEquals(fa, Rules.slotKey("r1", "u1", B, true));
+        assertNotEquals(fa, Rules.slotKey("r1", "u1", A, false));
+        assertEquals(Records.pairKey("r1", "u1", A), fa);
+    }
+
+    // ---- outside a login
+
+    @Test
+    void adminSeesPairLocks() {
+        Index running = new Index("g", NOW_S + 60);
+        assertTrue(Rules.lockedOutsideLogin(true, Counter.NONE, running, true, NOW));
+        assertFalse(Rules.lockedOutsideLogin(true, Counter.NONE, running, false, NOW));
+    }
+
+    @Test
+    void otherCallersSeeThePoolOnly() {
+        Index running = new Index("g", NOW_S + 60);
+        Counter poolLocked = new Counter(9, NOW, NOW_S + 60);
+        assertFalse(Rules.lockedOutsideLogin(false, Counter.NONE, running, true, NOW));
+        assertFalse(Rules.lockedOutsideLogin(false, null, running, true, NOW));
+        assertTrue(Rules.lockedOutsideLogin(false, poolLocked, null, true, NOW));
+        assertTrue(Rules.lockedOutsideLogin(true, poolLocked, null, true, NOW));
+        assertFalse(Rules.lockedOutsideLogin(false, new Counter(9, NOW, NOW_S - 1), running, true, NOW));
+    }
+}

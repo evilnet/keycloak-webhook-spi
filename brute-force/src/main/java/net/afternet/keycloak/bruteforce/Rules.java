@@ -1,0 +1,97 @@
+package net.afternet.keycloak.bruteforce;
+
+import java.util.function.Supplier;
+
+/** The provider's bookkeeping rules on plain values: generations, locks, lifespans, guard keys. */
+public final class Rules {
+    private Rules() {
+    }
+
+    /**
+     * The index a failure is recorded under. Without the per-user record (a first failure, or an
+     * admin cleared the user, which makes every earlier pair lock stale) or without an index (every
+     * pair record is stale already), a new generation with no lock.
+     */
+    public static Index indexForFailure(Index stored, boolean userRecordExists, Supplier<String> newGeneration) {
+        if (stored != null && userRecordExists) {
+            return stored;
+        }
+        return new Index(newGeneration.get(), 0);
+    }
+
+    /** A pair record counts only under the index's generation; otherwise it is none. */
+    public static Counter currentPair(Counter stored, String storedGeneration, Index index) {
+        if (stored == null || index == null || !index.generation().equals(storedGeneration)) {
+            return Counter.NONE;
+        }
+        return stored;
+    }
+
+    /** Whether this failure started or extended a lock. */
+    public static boolean locks(Counter before, Counter after, long nowMillis) {
+        return after.lockedAt(nowMillis) && after.notBeforeSeconds() != before.notBeforeSeconds();
+    }
+
+    /** Whether this failure took the source window over its limit. */
+    public static boolean windowLocks(Window before, Window after, int limit, long windowSeconds, long nowMillis) {
+        return !LockoutMath.windowLocked(before, limit, windowSeconds, nowMillis)
+                && LockoutMath.windowLocked(after, limit, windowSeconds, nowMillis);
+    }
+
+    /** A pair lives for the realm's Failure Reset Time or until its lock ends, whichever is later. */
+    public static long pairLifespan(LockSettings realm, Counter after, long nowMillis) {
+        return atLeastOne(Math.max(realm.maxDeltaTimeSeconds(), secondsUntil(after.notBeforeSeconds(), nowMillis)));
+    }
+
+    /** The index after a pair failure: its latest lock end rises with a pair lock, never falls. */
+    public static Index raise(Index index, Counter pairAfter, long nowMillis) {
+        if (!pairAfter.lockedAt(nowMillis) || pairAfter.notBeforeSeconds() <= index.pairLockedUntilSeconds()) {
+            return index;
+        }
+        return new Index(index.generation(), pairAfter.notBeforeSeconds());
+    }
+
+    /**
+     * The index lives for the Failure Reset Time, until its latest lock ends, and never shorter than
+     * the pair just written ({@code 0} when none was): so it outlives every pair written under it.
+     */
+    public static long indexLifespan(LockSettings realm, Index index, long pairLifespan, long nowMillis) {
+        return atLeastOne(Math.max(Math.max(realm.maxDeltaTimeSeconds(),
+                secondsUntil(index.pairLockedUntilSeconds(), nowMillis)), pairLifespan));
+    }
+
+    /** Whether the pool count started again (Failure Reset Time passed) rather than going up by one. */
+    public static boolean poolResets(Counter before, Counter after) {
+        return after.failures() != before.failures() + 1;
+    }
+
+    /**
+     * The same-moment guard's key. A source that counts on the pool (unknown, or not familiar to
+     * the user) shares one slot per user, so parallel attempts cannot all pass the pool check
+     * before any is counted; a familiar source has a slot of its own.
+     */
+    public static String slotKey(String realmId, String userId, Source source, boolean familiar) {
+        return Records.pairKey(realmId, userId, source.known() && familiar ? source : Source.UNKNOWN);
+    }
+
+    /**
+     * Outside a login (no authentication session). The admin REST API sees the pool and any
+     * running pair lock (the console's lock status and unlock); any other caller, such as token
+     * exchange, sees the pool only, so a stranger's pair lock never refuses the user there.
+     */
+    public static boolean lockedOutsideLogin(boolean adminRequest, Counter pool, Index index,
+            boolean userRecordExists, long nowMillis) {
+        if (adminRequest) {
+            return Decision.lockedForAdmin(pool, index, userRecordExists, nowMillis);
+        }
+        return pool != null && pool.lockedAt(nowMillis);
+    }
+
+    private static long secondsUntil(long epochSeconds, long nowMillis) {
+        return Math.max(0, epochSeconds - nowMillis / 1000);
+    }
+
+    private static long atLeastOne(long seconds) {
+        return Math.max(1, seconds);
+    }
+}
