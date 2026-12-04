@@ -6,6 +6,8 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.util.HashSet;
+import java.util.List;
 import org.junit.jupiter.api.Test;
 
 class RulesTest {
@@ -115,23 +117,48 @@ class RulesTest {
         assertFalse(Rules.poolResets(Counter.NONE, LockoutMath.fail(Counter.NONE, REALM, NOW)));
     }
 
-    // ---- the same-moment guard
+    // ---- the same-moment guard: which slots an attempt takes (spec §4.6)
+
+    static final String POOL_SLOT = Records.pairKey("r1", "u1", Source.UNKNOWN);
 
     @Test
-    void slotPerUserForEverySourceThatCountsOnThePool() {
-        String ua = Rules.slotKey("r1", "u1", A, false);
-        assertEquals(ua, Rules.slotKey("r1", "u1", B, false));
-        assertEquals(ua, Rules.slotKey("r1", "u1", Source.UNKNOWN, false));
-        assertEquals(ua, Rules.slotKey("r1", "u1", Source.UNKNOWN, true));
-        assertNotEquals(ua, Rules.slotKey("r1", "u2", A, false));
+    void familiarSourceTakesItsOwnPairSlotOnly() {
+        assertEquals(List.of(Records.pairKey("r1", "u1", A)), Rules.slotKeys("r1", "u1", A, true, 8));
+        assertEquals(List.of(Records.pairKey("r1", "u1", A)), Rules.slotKeys("r1", "u1", A, true, 0));
+        assertNotEquals(Rules.slotKeys("r1", "u1", A, true, 8), Rules.slotKeys("r1", "u1", B, true, 8));
     }
 
     @Test
-    void slotPerPairForAFamiliarSource() {
-        String fa = Rules.slotKey("r1", "u1", A, true);
-        assertNotEquals(fa, Rules.slotKey("r1", "u1", B, true));
-        assertNotEquals(fa, Rules.slotKey("r1", "u1", A, false));
-        assertEquals(Records.pairKey("r1", "u1", A), fa);
+    void unfamiliarKnownSourceTakesTheUsersPoolSlotAndTheSourcesSlot() {
+        List<String> a = Rules.slotKeys("r1", "u1", A, false, 8);
+        assertEquals(List.of(POOL_SLOT, Records.sourceKey("r1", A)), a);
+        // the pool slot is the user's whatever the source; the source slot is the source's whatever the user
+        assertEquals(POOL_SLOT, Rules.slotKeys("r1", "u1", B, false, 8).get(0));
+        assertEquals(a.get(1), Rules.slotKeys("r1", "u2", A, false, 8).get(1));
+        assertNotEquals(a.get(1), Rules.slotKeys("r1", "u1", B, false, 8).get(1));
+        assertNotEquals(a.get(1), Rules.slotKeys("r2", "u1", A, false, 8).get(1));
+    }
+
+    @Test
+    void noSourceSlotWhenTheSourceLimitIsOff() {
+        assertEquals(List.of(POOL_SLOT), Rules.slotKeys("r1", "u1", A, false, 0));
+    }
+
+    @Test
+    void unknownSourceTakesTheUsersPoolSlotOnly() {
+        for (boolean familiar : new boolean[] {false, true}) {
+            for (int limit : new int[] {0, 8}) {
+                assertEquals(List.of(POOL_SLOT), Rules.slotKeys("r1", "u1", Source.UNKNOWN, familiar, limit));
+            }
+        }
+        assertNotEquals(List.of(POOL_SLOT), Rules.slotKeys("r1", "u2", Source.UNKNOWN, false, 8));
+    }
+
+    @Test
+    void theThreeKindsOfSlotNeverShareAKey() {
+        String pair = Rules.slotKeys("r1", "u1", A, true, 8).get(0);
+        List<String> unfamiliar = Rules.slotKeys("r1", "u1", A, false, 8);
+        assertEquals(3, new HashSet<>(List.of(pair, unfamiliar.get(0), unfamiliar.get(1))).size());
     }
 
     // ---- outside a login
