@@ -1,0 +1,54 @@
+{
+  "realm": "ircbf-check",
+  "enabled": true,
+  "bruteForceProtected": true,
+  "permanentLockout": false,
+  "failureFactor": 3,
+  "waitIncrementSeconds": 60,
+  "maxFailureWaitSeconds": 900,
+  "maxDeltaTimeSeconds": 43200,
+  "quickLoginCheckMilliSeconds": 1,
+  "minimumQuickLoginWaitSeconds": 60,
+  "eventsEnabled": true,
+  "enabledEventTypes": [ "USER_DISABLED_BY_TEMPORARY_LOCKOUT", "LOGIN", "LOGIN_ERROR" ],
+  "clients": [
+    {
+      "clientId": "relay",
+      "enabled": true,
+      "publicClient": false,
+      "bearerOnly": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "relay-secret",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "attributes": { "irc.relay": "true" }
+    },
+    {
+      "clientId": "plain",
+      "enabled": true,
+      "publicClient": false,
+      "bearerOnly": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "plain-secret",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true
+    },
+    {
+      "clientId": "web",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true
+    }
+  ],
+  "users": [
+    { "username": "owner", "enabled": true, "email": "owner@example.invalid", "emailVerified": true, "firstName": "Owner", "lastName": "Check",
+      "credentials": [ { "type": "password", "value": "right-password", "temporary": false } ] },
+    { "username": "other", "enabled": true, "email": "other@example.invalid", "emailVerified": true, "firstName": "Other", "lastName": "Check",
+      "credentials": [ { "type": "password", "value": "right-password", "temporary": false } ] },
+    { "username": "third", "enabled": true, "email": "third@example.invalid", "emailVerified": true, "firstName": "Third", "lastName": "Check",
+      "credentials": [ { "type": "password", "value": "right-password", "temporary": false } ] },
+    { "username": "fourth", "enabled": true, "email": "fourth@example.invalid", "emailVerified": true, "firstName": "Fourth", "lastName": "Check",
+      "credentials": [ { "type": "password", "value": "right-password", "temporary": false } ] }
+  ]
+}
