@@ -10,7 +10,11 @@
   "quickLoginCheckMilliSeconds": 1,
   "minimumQuickLoginWaitSeconds": 60,
   "eventsEnabled": true,
-  "enabledEventTypes": [ "USER_DISABLED_BY_TEMPORARY_LOCKOUT", "LOGIN", "LOGIN_ERROR" ],
+  "enabledEventTypes": [
+    "USER_DISABLED_BY_TEMPORARY_LOCKOUT",
+    "LOGIN",
+    "LOGIN_ERROR"
+  ],
   "clients": [
     {
       "clientId": "relay",
@@ -21,7 +25,25 @@
       "secret": "relay-secret",
       "standardFlowEnabled": false,
       "directAccessGrantsEnabled": true,
-      "attributes": { "irc.relay": "true" }
+      "attributes": {
+        "irc.relay": "true"
+      }
+    },
+    {
+      "clientId": "relay-browser",
+      "enabled": true,
+      "publicClient": false,
+      "bearerOnly": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "relay-browser-secret",
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": [
+        "http://127.0.0.1/ircbf-callback"
+      ],
+      "attributes": {
+        "irc.relay": "true"
+      }
     },
     {
       "clientId": "plain",
@@ -38,17 +60,87 @@
       "enabled": true,
       "publicClient": true,
       "standardFlowEnabled": false,
-      "directAccessGrantsEnabled": true
+      "directAccessGrantsEnabled": true,
+      "attributes": {
+        "irc.relay": "true"
+      }
     }
   ],
   "users": [
-    { "username": "owner", "enabled": true, "email": "owner@example.invalid", "emailVerified": true, "firstName": "Owner", "lastName": "Check",
-      "credentials": [ { "type": "password", "value": "right-password", "temporary": false } ] },
-    { "username": "other", "enabled": true, "email": "other@example.invalid", "emailVerified": true, "firstName": "Other", "lastName": "Check",
-      "credentials": [ { "type": "password", "value": "right-password", "temporary": false } ] },
-    { "username": "third", "enabled": true, "email": "third@example.invalid", "emailVerified": true, "firstName": "Third", "lastName": "Check",
-      "credentials": [ { "type": "password", "value": "right-password", "temporary": false } ] },
-    { "username": "fourth", "enabled": true, "email": "fourth@example.invalid", "emailVerified": true, "firstName": "Fourth", "lastName": "Check",
-      "credentials": [ { "type": "password", "value": "right-password", "temporary": false } ] }
+    {
+      "username": "owner",
+      "enabled": true,
+      "email": "owner@example.invalid",
+      "emailVerified": true,
+      "firstName": "Owner",
+      "lastName": "Check",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "other",
+      "enabled": true,
+      "email": "other@example.invalid",
+      "emailVerified": true,
+      "firstName": "Other",
+      "lastName": "Check",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "third",
+      "enabled": true,
+      "email": "third@example.invalid",
+      "emailVerified": true,
+      "firstName": "Third",
+      "lastName": "Check",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "fourth",
+      "enabled": true,
+      "email": "fourth@example.invalid",
+      "emailVerified": true,
+      "firstName": "Fourth",
+      "lastName": "Check",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "fifth",
+      "enabled": true,
+      "email": "fifth@example.invalid",
+      "emailVerified": true,
+      "firstName": "Fifth",
+      "lastName": "Check",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    }
   ]
 }
