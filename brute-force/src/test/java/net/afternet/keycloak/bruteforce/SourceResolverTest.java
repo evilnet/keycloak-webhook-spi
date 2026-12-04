@@ -34,4 +34,17 @@ class SourceResolverTest {
     }
 
     @Test void unparsableConnectionIsUnknown() { assertEquals(Source.UNKNOWN, resolve(false, null, "not-an-address", NONE, 64)); }
+
+    @Test void malformedV6IsUnknown() {
+        for (String h : new String[]{"1::2::3", "1:2:3:4:5:6:7:8:9", "abc:def", "1.2.3.4:80", ":1:2:3:4:5:6:7",
+                "1:2:3:4:5:6:7:", "12345::1", "::ffff:1.2.3", "::ffff:01.2.3.4", ":::", "1:::2", "g::1"})
+            assertEquals(Source.UNKNOWN, resolve(true, h, "10.1.2.9", NONE, 64), h);
+    }
+
+    @Test void wellFormedV6IsKnown() {
+        for (String h : new String[]{"::", "::1", "1:2:3:4:5:6:7:8", "1:2:3:4:5:6:1.2.3.4", "1::", "::1.2.3.4"})
+            assertTrue(resolve(true, h, "10.1.2.9", NONE, 64).known(), h);
+        assertEquals(resolve(true, "2001:DB8:A:B::1", "x", NONE, 64), resolve(true, "2001:db8:a:b::1", "x", NONE, 64));
+        assertEquals(resolve(true, "203.0.113.7", "x", NONE, 64), resolve(true, "::ffff:203.0.113.7", "x", NONE, 64));
+    }
 }

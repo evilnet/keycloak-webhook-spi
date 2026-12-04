@@ -36,7 +36,7 @@ public final class CidrList {
         int prefix = a.length * 8;
         if (slash >= 0) {
             String p = entry.substring(slash + 1);
-            if (p.isEmpty() || p.length() > 3 || !p.chars().allMatch(c -> c >= '0' && c <= '9'))
+            if (p.isEmpty() || p.length() > 3 || (p.length() > 1 && p.charAt(0) == '0') || !p.chars().allMatch(c -> c >= '0' && c <= '9'))
                 throw new IllegalArgumentException("invalid prefix in CIDR entry: " + entry);
             prefix = Integer.parseInt(p);
             // a prefix on a v4-mapped v6 literal counts from the v6 start
@@ -83,17 +83,53 @@ public final class CidrList {
     static byte[] parseLiteral(String s) {
         if (s == null || s.isEmpty() || s.length() > 45) return null;
         if (s.indexOf(':') < 0) return parseV4(s);
-        for (int i = 0; i < s.length(); i++) {
-            char c = s.charAt(i);
-            boolean ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') || c == ':' || c == '.';
-            if (!ok) return null;
+        return parseV6(s);
+    }
+
+    private static int hexGroup(String g) {
+        if (g.isEmpty() || g.length() > 4) return -1;
+        int v = 0;
+        for (int i = 0; i < g.length(); i++) {
+            int d = Character.digit(g.charAt(i), 16);
+            if (d < 0 || g.charAt(i) > 'f') return -1;
+            v = v * 16 + d;
         }
-        try {
-            // text containing ':' is parsed as an IPv6 literal by the JDK; it is never looked up
-            return normalise(InetAddress.getByName(s));
-        } catch (java.net.UnknownHostException e) {
-            return null;
+        return v;
+    }
+
+    /** Hand-written IPv6 literal parser (1-4 hex digits per group, one "::" at most, optional dotted tail). */
+    private static byte[] parseV6(String s) {
+        byte[] v4 = null;
+        int lastColon = s.lastIndexOf(':');
+        String last = s.substring(lastColon + 1);
+        if (last.indexOf('.') >= 0) {
+            v4 = parseV4(last);
+            if (v4 == null) return null;
+            s = s.substring(0, lastColon + 1) + "0:0"; // placeholder for the last two groups
         }
+        int dc = s.indexOf("::");
+        int[] groups = new int[8];
+        if (dc < 0) {
+            String[] parts = s.split(":", -1);
+            if (parts.length != 8) return null;
+            for (int i = 0; i < 8; i++) if ((groups[i] = hexGroup(parts[i])) < 0) return null;
+        } else {
+            if (s.indexOf("::", dc + 1) >= 0) return null;
+            String left = s.substring(0, dc);
+            String right = s.substring(dc + 2);
+            String[] l = left.isEmpty() ? new String[0] : left.split(":", -1);
+            String[] r = right.isEmpty() ? new String[0] : right.split(":", -1);
+            if (l.length + r.length > 7) return null;
+            for (int i = 0; i < l.length; i++) if ((groups[i] = hexGroup(l[i])) < 0) return null;
+            for (int i = 0; i < r.length; i++) if ((groups[8 - r.length + i] = hexGroup(r[i])) < 0) return null;
+        }
+        byte[] out = new byte[16];
+        for (int i = 0; i < 8; i++) {
+            out[2 * i] = (byte) (groups[i] >> 8);
+            out[2 * i + 1] = (byte) groups[i];
+        }
+        if (v4 != null) System.arraycopy(v4, 0, out, 12, 4);
+        return isMapped(out) ? java.util.Arrays.copyOfRange(out, 12, 16) : out;
     }
 
     private static byte[] parseV4(String s) {
