@@ -1,0 +1,93 @@
+package net.afternet.keycloak.bruteforce;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import org.junit.jupiter.api.Test;
+
+class RecordsTest {
+    @Test
+    void roundTrip() {
+        Counter c = new Counter(4, 1_000_000_000L, 1_000_120L);
+        assertEquals(c, Records.counter(Records.encode(c, "g1")));
+        assertEquals("g1", Records.generation(Records.encode(c, "g1")));
+    }
+
+    @Test
+    void nullGenerationIsStoredAsEmpty() {
+        Map<String, String> m = Records.encode(Counter.NONE, null);
+        assertEquals("", Records.generation(m));
+        assertEquals(Counter.NONE, Records.counter(m));
+    }
+
+    @Test
+    void generationOfNothingIsNull() {
+        assertNull(Records.generation(null));
+        assertNull(Records.generation(Map.of("n", "1")));
+    }
+
+    @Test
+    void windowRoundTrip() {
+        Window w = new Window(7, 1_000_000_000L);
+        assertEquals(w, Records.window(Records.encode(w)));
+    }
+
+    @Test
+    void indexRoundTrip() {
+        Index i = new Index("g1", 1_000_120L);
+        assertEquals(i, Records.index(Records.encode(i)));
+    }
+
+    @Test
+    void malformedIsAbsent() {
+        assertNull(Records.counter(null));
+        assertNull(Records.counter(Map.of("n", "4")));
+        assertNull(Records.counter(Map.of("n", "four", "last", "1", "nb", "2", "gen", "g")));
+        assertNull(Records.counter(Map.of("n", "-1", "last", "1", "nb", "2", "gen", "g")));
+        assertNull(Records.counter(Map.of("n", "99999999999", "last", "1", "nb", "2", "gen", "g")));
+        assertNull(Records.index(Map.of("gen", "g")));
+        assertNull(Records.index(null));
+        assertNull(Records.index(Map.of("gen", "g", "until", "soon")));
+        assertNull(Records.window(null));
+        assertNull(Records.window(Map.of("n", "3")));
+        assertNull(Records.window(Map.of("n", "x", "start", "1")));
+        assertNull(Records.window(Map.of("n", "-2", "start", "1")));
+    }
+
+    @Test
+    void keysAreDistinctPerRealmUserSource() {
+        Source a = new Source(true, "203.0.113.7");
+        assertNotEquals(Records.pairKey("r1", "u1", a), Records.pairKey("r2", "u1", a));
+        assertNotEquals(Records.pairKey("r1", "u1", a), Records.familiarKey("r1", "u1", a));
+        assertTrue(Records.sourceKey("r1", a).startsWith("ircbf:s:"));
+    }
+
+    @Test
+    void keyFormats() {
+        Source a = new Source(true, "203.0.113.7");
+        assertEquals("ircbf:p:r:u:203.0.113.7", Records.pairKey("r", "u", a));
+        assertEquals("ircbf:f:r:u:203.0.113.7", Records.familiarKey("r", "u", a));
+        assertEquals("ircbf:s:r:203.0.113.7", Records.sourceKey("r", a));
+        assertEquals("ircbf:i:r:u", Records.indexKey("r", "u"));
+    }
+
+    @Test
+    void sourceKeysWithColonsStayDistinct() {
+        Source v6 = new Source(true, "20010db8000a000b/64");
+        Source odd = new Source(true, "a:b");
+        Set<String> keys = new HashSet<>();
+        for (String realm : new String[] {"r1", "r2"}) {
+            for (String user : new String[] {"u1", "u2"}) {
+                for (Source s : new Source[] {v6, odd, new Source(true, "b")}) {
+                    assertTrue(keys.add(Records.pairKey(realm, user, s)));
+                    assertTrue(keys.add(Records.familiarKey(realm, user, s)));
+                }
+            }
+        }
+    }
+}
