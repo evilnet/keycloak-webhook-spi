@@ -50,7 +50,25 @@ public record Settings(CidrList shared, int poolFactor, long familiarTtlSeconds,
         return v;
     }
 
+    /**
+     * Names the setting as the admin typed it ({@code pool-factor}, as in
+     * {@code --spi-brute-force-protector--irc-brute-force--pool-factor}) and as Keycloak passes it
+     * ({@code poolFactor}).
+     */
     private static IllegalArgumentException bad(String name, String value, String why) {
-        return new IllegalArgumentException("irc-brute-force: " + name + "=" + value + ": " + why);
+        return new IllegalArgumentException("irc-brute-force: " + kebab(name) + "=" + value + " (" + name + "): " + why);
+    }
+
+    /** {@code poolFactor} to {@code pool-factor}. */
+    static String kebab(String camel) {
+        StringBuilder b = new StringBuilder(camel.length() + 4);
+        for (char c : camel.toCharArray()) {
+            if (Character.isUpperCase(c)) {
+                b.append('-').append(Character.toLowerCase(c));
+            } else {
+                b.append(c);
+            }
+        }
+        return b.toString();
     }
 }

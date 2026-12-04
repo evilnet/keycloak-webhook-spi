@@ -37,8 +37,8 @@ class SettingsTest {
                 Map.entry("sourceLimit", "-1"))) {
             var e = assertThrows(IllegalArgumentException.class,
                     () -> Settings.from(k -> k.equals(bad.getKey()) ? bad.getValue() : null));
-            assertTrue(e.getMessage().startsWith("irc-brute-force: " + bad.getKey() + "=" + bad.getValue() + ": "),
-                    e.getMessage());
+            assertTrue(e.getMessage().startsWith("irc-brute-force: " + Settings.kebab(bad.getKey()) + "="
+                    + bad.getValue() + " (" + bad.getKey() + "): "), e.getMessage());
         }
         Settings s = Settings.from(Map.of("poolFactor", "1000", "sourceLimit", "1000000")::get);
         assertEquals(1000, s.poolFactor());
@@ -65,5 +65,18 @@ class SettingsTest {
         Settings s = Settings.from(k -> " ");
         assertEquals(3, s.poolFactor());
         assertFalse(s.shared().contains(InetAddress.getLoopbackAddress()));
+    }
+
+    @Test
+    void errorsNameTheSettingAsTypedAndAsKeycloakPassesIt() {
+        var e = assertThrows(IllegalArgumentException.class,
+                () -> Settings.from(k -> k.equals("poolFactor") ? "0" : null));
+        assertEquals("irc-brute-force: pool-factor=0 (poolFactor): must be at least 1", e.getMessage());
+        e = assertThrows(IllegalArgumentException.class,
+                () -> Settings.from(k -> k.equals("sharedAddresses") ? "10.0.0.0/33" : null));
+        assertTrue(e.getMessage().startsWith("irc-brute-force: shared-addresses=10.0.0.0/33 (sharedAddresses): "),
+                e.getMessage());
+        assertEquals("ipv6-prefix", Settings.kebab("ipv6Prefix"));
+        assertEquals("familiar-ttl", Settings.kebab("familiarTtl"));
     }
 }
