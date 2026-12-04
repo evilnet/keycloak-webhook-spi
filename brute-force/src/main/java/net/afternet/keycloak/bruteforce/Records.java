@@ -11,20 +11,25 @@ public final class Records {
     private Records() {
     }
 
+    /** Makes a key component unambiguous: {@code %} becomes {@code %25}, then {@code :} becomes {@code %3A}. */
+    private static String esc(String part) {
+        return part.replace("%", "%25").replace(":", "%3A");
+    }
+
     public static String pairKey(String realmId, String userId, Source s) {
-        return "ircbf:p:" + realmId + ":" + userId + ":" + s.key();
+        return "ircbf:p:" + esc(realmId) + ":" + esc(userId) + ":" + esc(s.key());
     }
 
     public static String familiarKey(String realmId, String userId, Source s) {
-        return "ircbf:f:" + realmId + ":" + userId + ":" + s.key();
+        return "ircbf:f:" + esc(realmId) + ":" + esc(userId) + ":" + esc(s.key());
     }
 
     public static String sourceKey(String realmId, Source s) {
-        return "ircbf:s:" + realmId + ":" + s.key();
+        return "ircbf:s:" + esc(realmId) + ":" + esc(s.key());
     }
 
     public static String indexKey(String realmId, String userId) {
-        return "ircbf:i:" + realmId + ":" + userId;
+        return "ircbf:i:" + esc(realmId) + ":" + esc(userId);
     }
 
     public static Map<String, String> encode(Counter c, String generation) {

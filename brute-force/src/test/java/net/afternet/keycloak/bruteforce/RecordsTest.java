@@ -90,4 +90,39 @@ class RecordsTest {
             }
         }
     }
+
+    private static long colons(String k) {
+        return k.chars().filter(c -> c == ':').count();
+    }
+
+    @Test
+    void colonsInRealmOrUserCannotCollide() {
+        Source a = new Source(true, "203.0.113.7");
+        assertNotEquals(Records.pairKey("a:b", "c", a), Records.pairKey("a", "b:c", a));
+        assertNotEquals(Records.familiarKey("a:b", "c", a), Records.familiarKey("a", "b:c", a));
+        assertNotEquals(Records.indexKey("a:b", "c"), Records.indexKey("a", "b:c"));
+    }
+
+    @Test
+    void escapedKeysHaveOnlyTheFixedSeparators() {
+        Source a = new Source(true, "a:b");
+        String user = "f:1234:alice";
+        assertEquals(4, colons(Records.pairKey("r:1", user, a)));
+        assertEquals(4, colons(Records.familiarKey("r:1", user, a)));
+        assertEquals(3, colons(Records.sourceKey("r:1", a)));
+        assertEquals(3, colons(Records.indexKey("r:1", user)));
+    }
+
+    @Test
+    void literalEscapeTextDiffersFromColon() {
+        assertNotEquals(Records.indexKey("r", "a%3Ab"), Records.indexKey("r", "a:b"));
+        assertNotEquals(Records.sourceKey("r", new Source(true, "a%3Ab")),
+                Records.sourceKey("r", new Source(true, "a:b")));
+    }
+
+    @Test
+    void plainKeyIsUnchanged() {
+        assertEquals("ircbf:p:r1:u1:203.0.113.7",
+                Records.pairKey("r1", "u1", new Source(true, "203.0.113.7")));
+    }
 }
