@@ -2,6 +2,7 @@ package net.afternet.keycloak.bruteforce;
 
 import static net.afternet.keycloak.bruteforce.RelayRequest.adminRequest;
 import static net.afternet.keycloak.bruteforce.RelayRequest.authenticatedRelay;
+import static net.afternet.keycloak.bruteforce.RelayRequest.unmarkedRelay;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -45,6 +46,25 @@ class RelayRequestTest {
             return "password";
         }, false, false, "true");
         assertFalse(read.get());
+    }
+
+    @Test
+    void anUnmarkedConfidentialClientOnThePasswordGrant() {
+        assertTrue(unmarkedRelay(TOKEN, "r1", () -> "password", false, false, null));
+        assertTrue(unmarkedRelay("/" + TOKEN, "r1", () -> "password", false, false, "false"));
+        assertTrue(unmarkedRelay(TOKEN, "r1", () -> "password", false, false, "TRUE"));
+        // marked: a relay, not an unmarked one
+        assertFalse(unmarkedRelay(TOKEN, "r1", () -> "password", false, false, "true"));
+        // a public client never authenticates; a bearer-only one is refused at the token endpoint
+        assertFalse(unmarkedRelay(TOKEN, "r1", () -> "password", true, false, null));
+        assertFalse(unmarkedRelay(TOKEN, "r1", () -> "password", false, true, null));
+        // the browser flow and other paths
+        assertFalse(unmarkedRelay("realms/r1/login-actions/authenticate", "r1", () -> "password", false, false, null));
+        assertFalse(unmarkedRelay(TOKEN, "r2", () -> "password", false, false, null));
+        assertFalse(unmarkedRelay(null, "r1", () -> "password", false, false, null));
+        // other grants
+        assertFalse(unmarkedRelay(TOKEN, "r1", () -> "client_credentials", false, false, null));
+        assertFalse(unmarkedRelay(TOKEN, "r1", () -> null, false, false, null));
     }
 
     @Test
