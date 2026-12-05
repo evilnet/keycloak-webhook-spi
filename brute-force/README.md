@@ -79,8 +79,9 @@ Right after install:
   after install everyone is a stranger. To start clean, unlock all users right after install
   too, the same way as after removal (below).
 - Nobody is familiar anywhere yet. Until each owner's next successful password login, every
-  login is a first-time login: every limit applies (per address, per address across accounts,
-  all strangers per account) and no place exempts the owner from the strangers' limit yet.
+  login is a first-time login, the owner's included: it counts per address, per address across
+  accounts (unless `source-limit` is 0) and against the account's limit for all strangers, and
+  the owner has no familiar place yet that stays open while those are locked.
   First-time logins for one account also go one at a time (see
   [Logins at the same moment](#logins-at-the-same-moment)), which a mass reconnect will meet.
 
@@ -196,8 +197,9 @@ WARN  [net.afternet.keycloak.bruteforce.IrcBruteForceProtector] (executor-thread
 ```
 
 The warning appears only in a realm with Brute Force Detection on (with it off, Keycloak never
-calls the module), once per client on each Keycloak node since that node started, and for at
-most 1000 clients.
+calls the module) and only on a login that names an existing account (Keycloak asks the module
+about a user, so a login for an unknown name never reaches it). It is logged once per client on
+each Keycloak node since that node started, and for at most 1000 clients.
 
 A relay that sends no header (an older X3 or ircd) gives no such signal: check the attribute on
 every relay client yourself. Any other client that sends the header where it is ignored (a
