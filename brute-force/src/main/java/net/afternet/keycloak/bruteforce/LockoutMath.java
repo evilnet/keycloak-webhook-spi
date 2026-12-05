@@ -1,8 +1,9 @@
 package net.afternet.keycloak.bruteforce;
 
 /**
- * Keycloak 26.4.7's {@code DefaultBruteForceProtector.failure()} (permanent lockout off) on plain
- * values, and a fixed-window counter. No setting value throws.
+ * Keycloak 26.8.2's {@code DefaultBruteForceProtector.failure()} (permanent lockout and the
+ * second-factor counter set aside) on plain values, and a fixed-window counter. No setting value
+ * throws.
  */
 public final class LockoutMath {
     private LockoutMath() {

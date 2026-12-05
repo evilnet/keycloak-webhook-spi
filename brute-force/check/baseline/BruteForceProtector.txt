@@ -2,7 +2,7 @@ public interface org.keycloak.services.managers.BruteForceProtector extends org.
   public abstract boolean isPermanentlyLockedOut(org.keycloak.models.KeycloakSession, org.keycloak.models.RealmModel, org.keycloak.models.UserModel);
   public abstract boolean isTemporarilyDisabled(org.keycloak.models.KeycloakSession, org.keycloak.models.RealmModel, org.keycloak.models.UserModel);
   public abstract void cleanUpPermanentLockout(org.keycloak.models.KeycloakSession, org.keycloak.models.RealmModel, org.keycloak.models.UserModel);
-  public abstract void failedLogin(org.keycloak.models.RealmModel, org.keycloak.models.UserModel, org.keycloak.common.ClientConnection, jakarta.ws.rs.core.UriInfo);
-  public abstract void successfulLogin(org.keycloak.models.RealmModel, org.keycloak.models.UserModel, org.keycloak.common.ClientConnection, jakarta.ws.rs.core.UriInfo);
+  public abstract void failedLogin(org.keycloak.models.RealmModel, org.keycloak.models.UserModel, org.keycloak.common.ClientConnection, jakarta.ws.rs.core.UriInfo, java.util.Set<java.lang.String>);
+  public abstract void successfulLogin(org.keycloak.models.RealmModel, org.keycloak.models.UserModel, org.keycloak.common.ClientConnection, jakarta.ws.rs.core.UriInfo, java.util.Set<java.lang.String>);
   public static final java.lang.String DISABLED_BY_PERMANENT_LOCKOUT;
 }

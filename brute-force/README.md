@@ -17,8 +17,8 @@ they came from, so that strangers' failures do not lock an account's owner out.
 What it does not do:
 
 - It never disables an account. A lock is always temporary.
-- Permanent lockout is not applied, even when the realm asks for it (see
-  [Realm settings](#realm-settings)).
+- Permanent lockout is not applied, even when the realm asks for it, and neither is the realm's
+  second-factor failure limit (see [Realm settings](#realm-settings)).
 - A relay login without an address (an older X3 or ircd, or one that has no address to send) is
   counted per account only, never under the relay's own address.
 
@@ -31,11 +31,14 @@ directory:
 mkdir -p ~/.m2
 docker run --rm --user "$(id -u):$(id -g)" -v "$HOME/.m2":/var/maven/.m2 -e MAVEN_CONFIG=/var/maven/.m2 \
     -v "$PWD":/w -w /w maven:3.9-eclipse-temurin-21 \
-    mvn -q -Duser.home=/var/maven -Dkeycloak.version=26.4.7 package
+    mvn -q -Duser.home=/var/maven -Dkeycloak.version=26.8.2 package
 ```
 
-The jar is `target/keycloak-irc-brute-force-1.0.0-SNAPSHOT.jar`. Before building for a version
-other than 26.4.7, run the [upgrade check](#upgrading-keycloak) for it.
+The jar is `target/keycloak-irc-brute-force-1.0.0-SNAPSHOT.jar`. The module is built for and
+checked against Keycloak 26.8.2 (both layers of the [upgrade check](#upgrading-keycloak)); 26.8.1
+passes the interface layer. It does not build against 26.6 or older: 26.5 and older pass no
+credential type with a login outcome, and 26.6 passes one as a plain string. Before building for
+a version other than 26.8.2, run the upgrade check for it.
 
 1. Copy the jar into Keycloak's `providers/` directory, next to the existing
    `keycloak-webhook-spi` jar.
@@ -54,7 +57,8 @@ To confirm it is active:
   `default-brute-force-detector` (order 0). Keycloak uses the one with the highest order.
 - Keycloak warns that the module uses an internal SPI. On 26.4.7 the warning appeared in the
   output of `bin/kc.sh build`, and at start under `start-dev` (which builds as it starts); a
-  `start --optimized` after the build did not print it again. This is expected:
+  `start --optimized` after the build did not print it again. On 26.8.2 it appears at start under
+  `start-dev` as well. This is expected:
   ```
   KC-SERVICES0047: irc-brute-force (net.afternet.keycloak.bruteforce.IrcBruteForceProtectorFactory) is implementing the internal SPI bruteForceProtector. This SPI is internal and may change without notice
   ```
@@ -69,9 +73,9 @@ To remove it:
    console, *Users*, the ⋮ menu in the toolbar, *Unlock all users*; or
    `DELETE /admin/realms/<realm>/attack-detection/brute-force/users`. The module's count of all
    strangers per account is kept in Keycloak's own per-account record, and goes up to Max Login
-   Failures × `pool-factor` (9 with the defaults). Keycloak's own protector reads that record as
-   its count against Max Login Failures alone (3), so accounts with strangers' failures can read
-   as locked the moment it is back.
+   Failures × `pool-factor` (90 with the defaults: Keycloak's Max Login Failures is 30). Keycloak's
+   own protector reads that record as its count against Max Login Failures alone (30), so
+   accounts with strangers' failures can read as locked the moment it is back.
 
 Everything else the module stored expires by itself.
 
@@ -107,13 +111,18 @@ per account:
 
 | Realm setting | Under this module |
 |---|---|
-| Max login failures | Failures from one address for one account before that address is locked for that account. The per-account limit for all strangers together is this × `pool-factor` (3 and 9 with the defaults). |
+| Max login failures | Failures from one address for one account before that address is locked for that account. The per-account limit for all strangers together is this × `pool-factor` (30 and 90 with the defaults). |
 | Wait increment, Max wait, Failure reset time, Quick login check milliseconds, Minimum quick login wait, the linear or multiple strategy | As in Keycloak, applied to each address's count and to the strangers' count separately. |
 | Brute force mode "Lockout permanently" (or "...after temporary lockout") | Not applied: the temporary rules above apply instead, and the log says so once per realm: `irc-brute-force: realm <name> has Permanent Lockout on; this provider never disables a user and applies its temporary lockout rules only`. |
 | Max temporary lockouts | Not used. |
+| The second-factor failure limit (`maxSecondaryAuthFailures`, default 0: off) | Not applied. In Keycloak's own protector its only effect is to disable the account for good; this module keeps no second-factor count, and a wrong one-time code counts like any other failure (per address, strangers per account, per address across accounts). What that gives up: in a realm that sets the limit, someone who already has the password and guesses one-time codes is held by the temporary locks only and is never locked out for good. The log says so once per realm: `irc-brute-force: realm <name> has a second-factor failure limit; this provider never disables a user and applies its temporary lockout rules only`. |
 
 Accounts disabled by Keycloak's permanent lockout before the module was installed stay disabled,
 and are shown and re-enabled as before.
+
+In a realm whose Max wait is above its Failure reset time, a lock on an account ends at the latest
+once Failure reset time has passed since that account's last failure: Keycloak (26.8) drops the
+per-account record then, and Keycloak's own locks end the same way.
 
 The limit for one address across accounts is not a realm setting: it is `source-limit` per
 `source-window`.
@@ -179,7 +188,7 @@ is harmless without this module; it must be replace before the jar goes in.
   locked when strangers' failures have locked the account for strangers, or when any address is
   locked for that user. *Unlock* (or `DELETE /admin/realms/<realm>/attack-detection/brute-force/users/<user id>`)
   releases all of it for that user. *Unlock all users* (*Users*, the ⋮ menu in the toolbar)
-  releases everyone.
+  releases everyone. The status's last failure is the account's last failure from any address.
 - **Events.** With user events saved and `USER_DISABLED_BY_TEMPORARY_LOCKOUT` among the saved
   types, each lock is an event of that type whose `ipAddress` is the end user's address (for IRC
   logins, from the relay's header; an IPv6 address shows as its prefix in hex followed by
@@ -249,6 +258,15 @@ What the FAIL lines mean:
 - `FAIL <check name>`: the module behaves differently on that version. The message says what was
   expected and what happened.
 
+Always run both layers. The interface layer cannot see every change that matters: Keycloak 26.8
+began dropping the per-account record once its last failure is older than the Failure reset
+time, a change in `keycloak-model-infinispan`, outside every baseline, and only the behaviour
+layer caught it (the module was changed to keep the record alive).
+
+Relay operators will see one change in their logs from Keycloak 26.6 on: the password grant
+answers a wrong password, and a login this module refuses, with HTTP 400 (`invalid_grant`)
+instead of 401. The two still look the same.
+
 ### When a run fails
 
 Do not upgrade Keycloak until a run on the new version exits 0. When a run fails, go through
@@ -268,7 +286,7 @@ these steps in order:
 
       | Type | Members the module calls |
       |---|---|
-      | `RealmModel` | `isBruteForceProtected`, `isPermanentLockout`, `getFailureFactor`, `getWaitIncrementSeconds`, `getMaxFailureWaitSeconds`, `getQuickLoginCheckMilliSeconds`, `getMinimumQuickLoginWaitSeconds`, `getMaxDeltaTimeSeconds`, `getBruteForceStrategy` |
+      | `RealmModel` | `isBruteForceProtected`, `isPermanentLockout`, `getMaxSecondaryAuthFailures`, `getFailureFactor`, `getWaitIncrementSeconds`, `getMaxFailureWaitSeconds`, `getQuickLoginCheckMilliSeconds`, `getMinimumQuickLoginWaitSeconds`, `getMaxDeltaTimeSeconds`, `getBruteForceStrategy` |
       | `KeycloakModelUtils` | `runJobInTransaction(KeycloakSessionFactory, KeycloakContext, KeycloakSessionTask)` |
       | `EventBuilder` | the constructor `EventBuilder(RealmModel, KeycloakSession)`, `event(EventType)`, `ipAddress(String)`, `user(String)`, `detail(String, String)`, `success()` |
       | `EventType` | `USER_DISABLED_BY_TEMPORARY_LOCKOUT` |
@@ -299,29 +317,19 @@ these steps in order:
 5. In any doubt, send it to a developer. `--accept` never writes anything when the module does
    not build against that version or a bytecode fact fails.
 
-A worked example, from the runs of 2026-12-04 against the baseline taken from 26.4.7 (interface
-layer only):
+A worked example: `--interface 26.4.7` against the baseline taken from 26.8.2 (2026-12-05).
 
-- `--interface 26.0.0`: exit 1. `FAIL interface build`: the module does not compile, because
-  26.0.0 has no `RealmModel.getBruteForceStrategy()` (the linear or multiple choice). Step 1: a
-  developer's. The diffs agree: `FAIL interface org.keycloak.models.RealmModel` shows the
-  strategy's getter and setter missing (the getter is in the table: not acceptable), and
-  `RealmRepresentation$BruteForceStrategy` does not exist. `FAIL interface
-  org.keycloak.models.utils.KeycloakModelUtils` shows one overload of
-  `runJobInTransactionWithResult` taking a `boolean` where 26.4.7 takes a `String`; that member
-  is not in the table, so on its own, with every behaviour check passing, step 3 would allow
-  accepting it. Verdict: 26.0.0 is older than this module supports.
-- `--interface 26.8.2` (the newest 26.x on that date): exit 1. `FAIL interface build` and
-  `FAIL interface org.keycloak.services.managers.BruteForceProtector`: `failedLogin` and
-  `successfulLogin` take an extra `Set<String>` argument (steps 1 and 2). `UserLoginFailureModel`
-  has new counters for second-factor failures (`getNumSecondaryAuthFailures`,
-  `incrementSecondaryAuthFailures`, `clearPrimaryAndSecondaryAuthFailures`) and
-  `UserLoginFailureProvider` a new default method `updateWithLatestRealmSettings`. The module
-  does not call them, but step 2 sends them to a developer anyway: they live in the per-account
-  record that holds the module's strangers' count, and Keycloak may call them itself.
-  `ClientConnection.getRemoteAddr()` became a default method; it is in the table, so step 3 does
-  not allow accepting it either (a developer would find it harmless). Both bytecode facts still
-  held. Verdict: do not upgrade to 26.8 until a developer has ported the module.
+- Exit 1. `FAIL interface build`: the module does not compile, because 26.4.7's
+  `BruteForceProtector` has `failedLogin` and `successfulLogin` without the set of credential
+  types, and its `RealmModel` has no `getMaxSecondaryAuthFailures()`. Step 1: a developer's.
+- The diffs agree. `FAIL interface org.keycloak.services.managers.BruteForceProtector` shows the
+  two methods with four arguments instead of five, and `UserLoginFailureModel`
+  (no second-factor counters) and `UserLoginFailureProvider` (no `updateWithLatestRealmSettings`)
+  differ too: step 2 would send those to a developer even on their own.
+  `FAIL interface org.keycloak.models.RealmModel` shows `get`/`setMaxSecondaryAuthFailures`
+  missing (the getter is in the table: not acceptable), and `ClientConnection.getRemoteAddr()` is
+  abstract instead of a default method (in the table too).
+- Verdict: 26.4.7 is older than this module supports.
 
 ## Clusters
 

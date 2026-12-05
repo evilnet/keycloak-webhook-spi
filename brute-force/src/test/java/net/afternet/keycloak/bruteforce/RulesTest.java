@@ -21,26 +21,26 @@ class RulesTest {
 
     @Test
     void keepsTheIndexWhenRecordAndIndexExist() {
-        Index i = new Index("g1", NOW_S + 60);
+        Index i = new Index("g1", NOW_S + 60, 0);
         assertSame(i, Rules.indexForFailure(i, true, () -> "new"));
     }
 
     @Test
     void newGenerationWhenTheUserRecordIsMissing() {
         // an admin cleared the user: every earlier pair lock goes stale, and the latest lock end too
-        assertEquals(new Index("new", 0), Rules.indexForFailure(new Index("g1", NOW_S + 60), false, () -> "new"));
+        assertEquals(new Index("new", 0, 0), Rules.indexForFailure(new Index("g1", NOW_S + 60, 0), false, () -> "new"));
     }
 
     @Test
     void newGenerationWhenTheIndexIsMissing() {
-        assertEquals(new Index("new", 0), Rules.indexForFailure(null, true, () -> "new"));
-        assertEquals(new Index("new", 0), Rules.indexForFailure(null, false, () -> "new"));
+        assertEquals(new Index("new", 0, 0), Rules.indexForFailure(null, true, () -> "new"));
+        assertEquals(new Index("new", 0, 0), Rules.indexForFailure(null, false, () -> "new"));
     }
 
     @Test
     void pairUnderAnotherGenerationCountsAsNone() {
         Counter c = new Counter(2, NOW - 1000, 0);
-        Index i = new Index("g1", 0);
+        Index i = new Index("g1", 0, 0);
         assertEquals(c, Rules.currentPair(c, "g1", i));
         assertEquals(Counter.NONE, Rules.currentPair(c, "g0", i));
         assertEquals(Counter.NONE, Rules.currentPair(c, null, i));
@@ -84,8 +84,8 @@ class RulesTest {
 
     @Test
     void indexRaisedByAPairLockAndNeverLowered() {
-        Index i = new Index("g1", NOW_S + 100);
-        assertEquals(new Index("g1", NOW_S + 900), Rules.raise(i, new Counter(3, NOW, NOW_S + 900), NOW));
+        Index i = new Index("g1", NOW_S + 100, 0);
+        assertEquals(new Index("g1", NOW_S + 900, 0), Rules.raise(i, new Counter(3, NOW, NOW_S + 900), NOW));
         assertSame(i, Rules.raise(i, new Counter(3, NOW, NOW_S + 50), NOW));
         assertSame(i, Rules.raise(i, new Counter(1, NOW, 0), NOW));
     }
@@ -93,15 +93,15 @@ class RulesTest {
     @Test
     void indexLifespanCoversTheLatestLockAndThePairJustWritten() {
         LockSettings shortReset = new LockSettings(3, 60, 900, 1, 60, 30, true);
-        assertEquals(30, Rules.indexLifespan(shortReset, new Index("g", 0), 0, NOW));
-        assertEquals(500, Rules.indexLifespan(shortReset, new Index("g", NOW_S + 500), 0, NOW));
-        assertEquals(700, Rules.indexLifespan(shortReset, new Index("g", NOW_S + 500), 700, NOW));
+        assertEquals(30, Rules.indexLifespan(shortReset, new Index("g", 0, 0), 0, NOW));
+        assertEquals(500, Rules.indexLifespan(shortReset, new Index("g", NOW_S + 500, 0), 0, NOW));
+        assertEquals(700, Rules.indexLifespan(shortReset, new Index("g", NOW_S + 500, 0), 700, NOW));
         LockSettings noReset = new LockSettings(3, 60, 900, 1, 60, 0, true);
-        assertEquals(1, Rules.indexLifespan(noReset, new Index("g", 0), 0, NOW));
+        assertEquals(1, Rules.indexLifespan(noReset, new Index("g", 0, 0), 0, NOW));
         // whatever pair was just written, the index lives at least as long
         Counter after = new Counter(3, NOW, NOW_S + 900);
         long pair = Rules.pairLifespan(shortReset, after, NOW);
-        assertTrue(Rules.indexLifespan(shortReset, Rules.raise(new Index("g", 0), after, NOW), pair, NOW) >= pair);
+        assertTrue(Rules.indexLifespan(shortReset, Rules.raise(new Index("g", 0, 0), after, NOW), pair, NOW) >= pair);
     }
 
     // ---- the pool in Keycloak's per-user record
@@ -115,6 +115,61 @@ class RulesTest {
         Counter next = LockoutMath.fail(new Counter(5, NOW - 1000, 0), REALM.times(3), NOW);
         assertFalse(Rules.poolResets(new Counter(5, NOW - 1000, 0), next));
         assertFalse(Rules.poolResets(Counter.NONE, LockoutMath.fail(Counter.NONE, REALM, NOW)));
+    }
+
+    // ---- the pool's clock, in the index (Keycloak 26.8 keeps the per-user record alive with every failure)
+
+    @Test
+    void aNewGenerationClearsThePoolClock() {
+        assertEquals(0, Rules.indexForFailure(new Index("g1", NOW_S + 60, NOW - 5000), false, () -> "new")
+                .poolLastFailureMillis());
+        assertEquals(0, Rules.indexForFailure(null, true, () -> "new").poolLastFailureMillis());
+        // the same generation keeps it
+        assertEquals(NOW - 5000, Rules.indexForFailure(new Index("g1", 0, NOW - 5000), true, () -> "new")
+                .poolLastFailureMillis());
+    }
+
+    @Test
+    void aPoolFailureSetsThePoolClockToNow() {
+        Index i = new Index("g1", NOW_S + 100, NOW - 50_000);
+        Counter after = LockoutMath.fail(Rules.poolCounter(1, 0, i), REALM.times(3), NOW);
+        assertEquals(new Index("g1", NOW_S + 100, NOW), Rules.afterPoolFailure(i, after));
+    }
+
+    @Test
+    void aFamiliarFailureLeavesThePoolClock() {
+        // a familiar failure touches the index only through its pair (raise)
+        Index i = new Index("g1", NOW_S + 100, NOW - 50_000);
+        assertEquals(NOW - 50_000, Rules.raise(i, new Counter(3, NOW, NOW_S + 900), NOW).poolLastFailureMillis());
+        assertEquals(NOW - 50_000, Rules.raise(i, new Counter(1, NOW, 0), NOW).poolLastFailureMillis());
+    }
+
+    @Test
+    void thePoolCounterTakesItsClockFromTheIndex() {
+        assertEquals(new Counter(4, NOW - 7000, NOW_S + 30), Rules.poolCounter(4, NOW_S + 30, new Index("g", 0, NOW - 7000)));
+        assertEquals(new Counter(4, 0, NOW_S + 30), Rules.poolCounter(4, NOW_S + 30, null));
+    }
+
+    @Test
+    void thePoolResetsByItsOwnClockAfterAFamiliarFailure() {
+        // The pool's last failure is past the Failure Reset Time; a familiar failure a moment ago set
+        // the per-user record's lastFailure to then. The next pool failure starts the count again.
+        LockSettings pool = REALM.times(3);
+        long poolLast = NOW - (pool.maxDeltaTimeSeconds() + 1) * 1000L;
+        Counter after = LockoutMath.fail(Rules.poolCounter(5, 0, new Index("g", 0, poolLast)), pool, NOW);
+        assertEquals(1, after.failures());
+        // with the record's clock (a familiar failure 500 ms ago) it would have gone on to 6
+        assertEquals(6, LockoutMath.fail(new Counter(5, NOW - 500, 0), pool, NOW).failures());
+    }
+
+    @Test
+    void aFamiliarFailureDoesNotMakeTheNextPoolFailureQuick() {
+        LockSettings quick = new LockSettings(3, 60, 900, 60_000, 60, 43200, false).times(3);
+        long poolLast = NOW - 120_000; // the pool's last failure: two minutes ago, outside Quick Login Check
+        Counter after = LockoutMath.fail(Rules.poolCounter(1, 0, new Index("g", 0, poolLast)), quick, NOW);
+        assertFalse(after.lockedAt(NOW));
+        // with the record's clock (a familiar failure 1 s ago) the pool would take the quick-login wait
+        assertTrue(LockoutMath.fail(new Counter(1, NOW - 1000, 0), quick, NOW).lockedAt(NOW));
     }
 
     // ---- the same-moment guard: which slots an attempt takes (spec §4.6)
@@ -165,14 +220,14 @@ class RulesTest {
 
     @Test
     void adminSeesPairLocks() {
-        Index running = new Index("g", NOW_S + 60);
+        Index running = new Index("g", NOW_S + 60, 0);
         assertTrue(Rules.lockedOutsideLogin(true, Counter.NONE, running, true, NOW));
         assertFalse(Rules.lockedOutsideLogin(true, Counter.NONE, running, false, NOW));
     }
 
     @Test
     void otherCallersSeeThePoolOnly() {
-        Index running = new Index("g", NOW_S + 60);
+        Index running = new Index("g", NOW_S + 60, 0);
         Counter poolLocked = new Counter(9, NOW, NOW_S + 60);
         assertFalse(Rules.lockedOutsideLogin(false, Counter.NONE, running, true, NOW));
         assertFalse(Rules.lockedOutsideLogin(false, null, running, true, NOW));

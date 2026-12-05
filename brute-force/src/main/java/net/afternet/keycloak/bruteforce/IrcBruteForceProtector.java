@@ -42,6 +42,8 @@ final class IrcBruteForceProtector implements BruteForceProtector {
     /**
      * Node-wide state. {@code userLocks} (by realm and user) and {@code sourceLocks} (by realm and
      * source) serialise each record's read-modify-write on this node; always user first, then source.
+     * {@code warnedRealms} remembers which once-per-realm warnings have been logged (keyed by the
+     * realm's id for Permanent Lockout, {@code second-factor/} and the id for the second-factor limit).
      * {@code ignoredHeaders} remembers which clients' ignored address headers have been logged.
      */
     record Node(Settings settings, InFlight inFlight, KeyLocks userLocks, KeyLocks sourceLocks,
@@ -62,12 +64,21 @@ final class IrcBruteForceProtector implements BruteForceProtector {
 
     // ------------------------------------------------------------------ login outcomes
 
+    /**
+     * {@code authenticationCategories}: the credential types the attempt used, or {@code null} when
+     * Keycloak does not say. A failure that names only types Keycloak does not count is ignored.
+     */
     @Override
-    public void failedLogin(RealmModel realm, UserModel user, ClientConnection clientConnection, UriInfo uriInfo) {
+    public void failedLogin(RealmModel realm, UserModel user, ClientConnection clientConnection, UriInfo uriInfo,
+            Set<String> authenticationCategories) {
         if (!realm.isBruteForceProtected()) {
             return;
         }
+        if (!Categories.countsFailure(authenticationCategories)) {
+            return;
+        }
         warnPermanentLockout(realm);
+        warnSecondFactorLimit(realm);
         Source src = source(session, realm, clientConnection);
         long now = Time.currentTimeMillis();
         String realmId = realm.getId();
@@ -125,9 +136,10 @@ final class IrcBruteForceProtector implements BruteForceProtector {
                     }
                 }
                 case POOL -> {
-                    Counter before = RecordStore.pool(userRecord);
+                    Counter before = RecordStore.pool(userRecord, index);
                     Counter after = LockoutMath.fail(before, realmSettings.times(settings.poolFactor()), now);
                     RecordStore.storePool(userRecord, before, after);
+                    index = Rules.afterPoolFailure(index, after);
                     if (Rules.locks(before, after, now)) {
                         lockEvent(s, realm, userId, src, Kind.POOL, after.failures(), after.notBeforeSeconds());
                     }
@@ -150,12 +162,21 @@ final class IrcBruteForceProtector implements BruteForceProtector {
                 }
             }
         }
+        // Last, after any clearFailures(): Keycloak 26.8 keeps the per-user record for the Failure
+        // Reset Time after its lastFailure, so every failure, from any source, keeps it alive (the
+        // record outlives every current pair count, and its absence still means an admin cleared it).
+        userRecord.setLastFailure(now);
         store.putIndex(userId, index, Rules.indexLifespan(realmSettings, index, pairLifespan, now));
     }
 
+    /** A success is acted on only when Keycloak names a counted credential type among those used. */
     @Override
-    public void successfulLogin(RealmModel realm, UserModel user, ClientConnection clientConnection, UriInfo uriInfo) {
+    public void successfulLogin(RealmModel realm, UserModel user, ClientConnection clientConnection, UriInfo uriInfo,
+            Set<String> authenticationCategories) {
         if (!realm.isBruteForceProtected()) {
+            return;
+        }
+        if (!Categories.countsSuccess(authenticationCategories)) {
             return;
         }
         Source src = source(session, realm, clientConnection);
@@ -190,6 +211,7 @@ final class IrcBruteForceProtector implements BruteForceProtector {
             return false;
         }
         warnPermanentLockout(realm);
+        warnSecondFactorLimit(realm);
         long now = Time.currentTimeMillis();
         String userId = user.getId();
         KeycloakContext ctx = session.getContext();
@@ -238,7 +260,7 @@ final class IrcBruteForceProtector implements BruteForceProtector {
             RecordStore.Pair stored = src.known() ? store.pair(userId, src) : null;
             Counter pair = stored == null ? null : Rules.currentPair(stored.counter(), stored.generation(), index);
             Window window = src.known() ? store.source(src) : null;
-            refused = Decision.refusedBy(src, familiar, pair, true, RecordStore.pool(userRecord), window,
+            refused = Decision.refusedBy(src, familiar, pair, true, RecordStore.pool(userRecord, index), window,
                     settings.sourceLimit(), settings.sourceWindowSeconds(), now);
         } catch (RuntimeException e) {
             log.warnf(e, "irc-brute-force: could not read records for user %s from %s; not refusing", userId, src.key());
@@ -261,7 +283,7 @@ final class IrcBruteForceProtector implements BruteForceProtector {
             UserLoginFailureModel userRecord = store.userRecord(userId);
             boolean admin = RelayRequest.adminRequest(requestPath(session.getContext()));
             Index index = admin && userRecord != null ? store.index(userId) : null;
-            return Rules.lockedOutsideLogin(admin, RecordStore.pool(userRecord), index, userRecord != null, now);
+            return Rules.lockedOutsideLogin(admin, RecordStore.pool(userRecord, index), index, userRecord != null, now);
         } catch (RuntimeException e) {
             log.warnf(e, "irc-brute-force: could not read records for user %s; not reporting a lock", userId);
             return false;
@@ -283,7 +305,7 @@ final class IrcBruteForceProtector implements BruteForceProtector {
         if (!realm.isBruteForceProtected()) {
             return;
         }
-        // Keycloak 26.4.7's DefaultBruteForceProtector body.
+        // Keycloak 26.8.2's DefaultBruteForceProtector body (unchanged since 26.4.7).
         if (DISABLED_BY_PERMANENT_LOCKOUT.equals(user.getFirstAttribute(UserModel.DISABLED_REASON))
                 || isPermanentlyLockedOut(session, realm, user)) {
             user.removeAttribute(UserModel.DISABLED_REASON);
@@ -378,6 +400,17 @@ final class IrcBruteForceProtector implements BruteForceProtector {
         if (realm.isPermanentLockout() && node.warnedRealms().add(realm.getId())) {
             log.warnf("irc-brute-force: realm %s has Permanent Lockout on; this provider never disables a user "
                     + "and applies its temporary lockout rules only", realm.getName());
+        }
+    }
+
+    /**
+     * Keycloak's only use of the second-factor limit is a permanent lockout, which this provider never
+     * applies (spec §4.5): it keeps no second-factor count, and a failed code counts as any failure.
+     */
+    private void warnSecondFactorLimit(RealmModel realm) {
+        if (realm.getMaxSecondaryAuthFailures() > 0 && node.warnedRealms().add("second-factor/" + realm.getId())) {
+            log.warnf("irc-brute-force: realm %s has a second-factor failure limit; this provider never disables "
+                    + "a user and applies its temporary lockout rules only", realm.getName());
         }
     }
 }

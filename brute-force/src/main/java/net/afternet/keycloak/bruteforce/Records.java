@@ -80,7 +80,8 @@ public final class Records {
 
     public static Map<String, String> encode(Index i) {
         return Map.of("gen", i.generation() == null ? "" : i.generation(),
-                "until", Long.toString(i.pairLockedUntilSeconds()));
+                "until", Long.toString(i.pairLockedUntilSeconds()),
+                "pool", Long.toString(i.poolLastFailureMillis()));
     }
 
     public static Index index(Map<String, String> m) {
@@ -88,7 +89,8 @@ public final class Records {
             if (m == null || m.get("gen") == null) {
                 return null;
             }
-            return new Index(m.get("gen"), Long.parseLong(m.get("until")));
+            String pool = m.get("pool"); // absent in an index written before the pool clock moved here
+            return new Index(m.get("gen"), Long.parseLong(m.get("until")), pool == null ? 0 : Long.parseLong(pool));
         } catch (NumberFormatException e) {
             return null;
         }

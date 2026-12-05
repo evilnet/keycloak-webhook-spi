@@ -75,12 +75,16 @@ final class RecordStore {
         return failures.addUserLoginFailure(realm, userId);
     }
 
-    /** The pool counter held in the per-user record; {@code null} for no record. */
-    static Counter pool(UserLoginFailureModel m) {
-        return m == null ? null : new Counter(m.getNumFailures(), m.getLastFailure(), m.getFailedLoginNotBefore());
+    /** The pool counter (see {@link Rules#poolCounter}); {@code null} for no record. */
+    static Counter pool(UserLoginFailureModel m, Index index) {
+        return m == null ? null : Rules.poolCounter(m.getNumFailures(), m.getFailedLoginNotBefore(), index);
     }
 
-    /** Writes {@code after}, which {@link LockoutMath#fail} computed from {@code before}, into the per-user record. */
+    /**
+     * Writes {@code after}, which {@link LockoutMath#fail} computed from {@code before}, into the
+     * per-user record: the count and the lock end. Its {@code lastFailure} is the caller's (every
+     * failure sets it, last); the pool's own clock is in the index.
+     */
     static void storePool(UserLoginFailureModel m, Counter before, Counter after) {
         if (Rules.poolResets(before, after)) {
             // Failure Reset Time passed: the count starts again (Keycloak's own clearFailures()).
@@ -89,7 +93,6 @@ final class RecordStore {
             m.setLastIPFailure(ip);
         }
         m.incrementFailures();
-        m.setLastFailure(after.lastFailureMillis());
         if (after.notBeforeSeconds() != m.getFailedLoginNotBefore()) {
             m.setFailedLoginNotBefore((int) Math.min(Integer.MAX_VALUE, after.notBeforeSeconds()));
         }

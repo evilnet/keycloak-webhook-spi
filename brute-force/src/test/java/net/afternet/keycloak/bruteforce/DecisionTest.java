@@ -78,9 +78,9 @@ class DecisionTest {
     @Test
     void adminSeesPoolOrPairLock() {
         assertTrue(lockedForAdmin(LOCKED, null, true, NOW));
-        assertTrue(lockedForAdmin(OPEN, new Index("g1", NOW / 1000 + 60), true, NOW));
-        assertFalse(lockedForAdmin(OPEN, new Index("g1", NOW / 1000 - 1), true, NOW));
-        assertFalse(lockedForAdmin(OPEN, new Index("g1", NOW / 1000 + 60), false, NOW));
+        assertTrue(lockedForAdmin(OPEN, new Index("g1", NOW / 1000 + 60, 0), true, NOW));
+        assertFalse(lockedForAdmin(OPEN, new Index("g1", NOW / 1000 - 1, 0), true, NOW));
+        assertFalse(lockedForAdmin(OPEN, new Index("g1", NOW / 1000 + 60, 0), false, NOW));
         assertFalse(lockedForAdmin(LOCKED, null, false, NOW));
         assertFalse(lockedForAdmin(null, null, true, NOW));
     }

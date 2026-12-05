@@ -68,6 +68,27 @@
   ],
   "users": [
     {
+      "username": "otpuser",
+      "enabled": true,
+      "email": "otpuser@example.invalid",
+      "emailVerified": true,
+      "firstName": "Otp",
+      "lastName": "Check",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        },
+        {
+          "type": "otp",
+          "userLabel": "check",
+          "secretData": "{\"value\":\"ircbf-check-fixed-totp-secret\"}",
+          "credentialData": "{\"subType\":\"totp\",\"digits\":6,\"counter\":0,\"period\":30,\"algorithm\":\"HmacSHA1\"}"
+        }
+      ]
+    },
+    {
       "username": "owner",
       "enabled": true,
       "email": "owner@example.invalid",
