@@ -109,10 +109,10 @@ class RulesTest {
     @Test
     void poolResetsWhenTheCountStartsAgain() {
         Counter before = new Counter(5, NOW - 50_000_000L, 0);
-        Counter after = LockoutMath.fail(before, REALM.times(3), NOW); // past Failure Reset Time
+        Counter after = LockoutMath.fail(before, REALM.pool(3), NOW); // past Failure Reset Time
         assertEquals(1, after.failures());
         assertTrue(Rules.poolResets(before, after));
-        Counter next = LockoutMath.fail(new Counter(5, NOW - 1000, 0), REALM.times(3), NOW);
+        Counter next = LockoutMath.fail(new Counter(5, NOW - 1000, 0), REALM.pool(3), NOW);
         assertFalse(Rules.poolResets(new Counter(5, NOW - 1000, 0), next));
         assertFalse(Rules.poolResets(Counter.NONE, LockoutMath.fail(Counter.NONE, REALM, NOW)));
     }
@@ -132,7 +132,7 @@ class RulesTest {
     @Test
     void aPoolFailureSetsThePoolClockToNow() {
         Index i = new Index("g1", NOW_S + 100, NOW - 50_000);
-        Counter after = LockoutMath.fail(Rules.poolCounter(1, 0, i), REALM.times(3), NOW);
+        Counter after = LockoutMath.fail(Rules.poolCounter(1, 0, i), REALM.pool(3), NOW);
         assertEquals(new Index("g1", NOW_S + 100, NOW), Rules.afterPoolFailure(i, after));
     }
 
@@ -154,7 +154,7 @@ class RulesTest {
     void thePoolResetsByItsOwnClockAfterAFamiliarFailure() {
         // The pool's last failure is past the Failure Reset Time; a familiar failure a moment ago set
         // the per-user record's lastFailure to then. The next pool failure starts the count again.
-        LockSettings pool = REALM.times(3);
+        LockSettings pool = REALM.pool(3);
         long poolLast = NOW - (pool.maxDeltaTimeSeconds() + 1) * 1000L;
         Counter after = LockoutMath.fail(Rules.poolCounter(5, 0, new Index("g", 0, poolLast)), pool, NOW);
         assertEquals(1, after.failures());
@@ -162,14 +162,40 @@ class RulesTest {
         assertEquals(6, LockoutMath.fail(new Counter(5, NOW - 500, 0), pool, NOW).failures());
     }
 
+    // ---- the pool takes no quick-login wait (the user's decision, 2026-12-05)
+
     @Test
-    void aFamiliarFailureDoesNotMakeTheNextPoolFailureQuick() {
-        LockSettings quick = new LockSettings(3, 60, 900, 60_000, 60, 43200, false).times(3);
-        long poolLast = NOW - 120_000; // the pool's last failure: two minutes ago, outside Quick Login Check
-        Counter after = LockoutMath.fail(Rules.poolCounter(1, 0, new Index("g", 0, poolLast)), quick, NOW);
-        assertFalse(after.lockedAt(NOW));
-        // with the record's clock (a familiar failure 1 s ago) the pool would take the quick-login wait
-        assertTrue(LockoutMath.fail(new Counter(1, NOW - 1000, 0), quick, NOW).lockedAt(NOW));
+    void twoPoolFailuresCloseTogetherDoNotLockThePool() {
+        // Keycloak's defaults: Quick Login Check 1000 ms, Minimum Quick Login Wait 60 s.
+        LockSettings realm = new LockSettings(30, 60, 900, 1000, 60, 43200, true);
+        LockSettings pool = realm.pool(3);
+        Counter first = LockoutMath.fail(Counter.NONE, pool, NOW - 1);
+        Counter second = LockoutMath.fail(first, pool, NOW); // 1 ms later
+        assertEquals(2, second.failures());
+        assertFalse(second.lockedAt(NOW));
+        // one address's own count takes the wait for the same two failures
+        Counter pair = LockoutMath.fail(LockoutMath.fail(Counter.NONE, realm, NOW - 1), realm, NOW);
+        assertTrue(pair.lockedAt(NOW));
+        assertEquals(NOW_S + 60, pair.notBeforeSeconds());
+    }
+
+    @Test
+    void thePoolStillLocksAtItsLimitHoweverFastTheFailuresCome() {
+        LockSettings pool = new LockSettings(3, 60, 900, 1000, 60, 43200, true).pool(3);
+        Counter c = Counter.NONE;
+        for (int i = 0; i < 8; i++) {
+            c = LockoutMath.fail(c, pool, NOW + i);
+            assertFalse(c.lockedAt(NOW + i), "locked at failure " + (i + 1));
+        }
+        c = LockoutMath.fail(c, pool, NOW + 8); // the 9th: 3 x 3
+        assertTrue(c.lockedAt(NOW + 8));
+    }
+
+    @Test
+    void thePoolIsNotQuickEvenWhenTheClockStepsBack() {
+        LockSettings pool = new LockSettings(30, 60, 900, 1000, 60, 43200, true).pool(3);
+        Counter c = LockoutMath.fail(new Counter(1, NOW + 5000, 0), pool, NOW); // last failure "in the future"
+        assertFalse(c.lockedAt(NOW));
     }
 
     // ---- the same-moment guard: which slots an attempt takes (spec §4.6)

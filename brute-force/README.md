@@ -79,8 +79,9 @@ Right after install:
   after install everyone is a stranger. To start clean, unlock all users right after install
   too, the same way as after removal (below).
 - Nobody is familiar anywhere yet. Until each owner's next successful password login, every
-  login is a first-time login: the protection is the per-account limit for all strangers
-  alone, and first-time logins for one account go one at a time (see
+  login is a first-time login: every limit applies (per address, per address across accounts,
+  all strangers per account) and no place exempts the owner from the strangers' limit yet.
+  First-time logins for one account also go one at a time (see
   [Logins at the same moment](#logins-at-the-same-moment)), which a mass reconnect will meet.
 
 The same holds after a restart of a single-node Keycloak (see [Clusters](#clusters)), except that
@@ -133,7 +134,8 @@ per account:
 | Realm setting | Under this module |
 |---|---|
 | Max login failures | Failures from one address for one account before that address is locked for that account. The per-account limit for all strangers together is this × `pool-factor` (30 and 90 with the defaults). |
-| Wait increment, Max wait, Failure reset time, Quick login check milliseconds, Minimum quick login wait, the linear or multiple strategy | As in Keycloak, applied to each address's count and to the strangers' count separately. |
+| Wait increment, Max wait, Failure reset time, the linear or multiple strategy | As in Keycloak, applied to each address's count and to the strangers' count separately. |
+| Quick login check milliseconds, Minimum quick login wait | As in Keycloak for each address's count: two failures from one address for one account within the Quick login check lock that address for that account for the Minimum quick login wait. **Not applied to the strangers' count**: that one locks only at Max login failures × `pool-factor`. With Keycloak's defaults (1000 ms, 60 s) two strangers' failures within a second would otherwise lock the account for every new address for a minute, and anyone could keep it that way with two requests a minute. What that gives up: someone who guesses from a new address every time is not slowed down after two fast tries, and is stopped at Max login failures × `pool-factor`. |
 | Brute force mode "Lockout permanently" (or "...after temporary lockout") | Not applied: the temporary rules above apply instead, and the log says so once per realm: `irc-brute-force: realm <name> has Permanent Lockout on; this provider never disables a user and applies its temporary lockout rules only`. |
 | Max temporary lockouts | Not used. |
 | The second-factor failure limit (`maxSecondaryAuthFailures`, default 0: off) | Not applied. In Keycloak's own protector its only effect is to disable the account for good; this module keeps no second-factor count, and a wrong one-time code counts like any other failure (per address, strangers per account, per address across accounts). What that gives up: in a realm that sets the limit, someone who already has the password and guesses one-time codes is held by the temporary locks only and is never locked out for good. The log says so once per realm: `irc-brute-force: realm <name> has a second-factor failure limit; this provider never disables a user and applies its temporary lockout rules only`. |
@@ -192,6 +194,10 @@ logs a warning, once per client:
 ```
 WARN  [net.afternet.keycloak.bruteforce.IrcBruteForceProtector] (executor-thread-1) irc-brute-force: client <client id> in realm <realm> sent the X-IRC-Client-Address header on a password grant but is not marked as a relay: the header is ignored and every login it sends is counted under the connection's address (the relay's own). If it is a relay, set the client attribute irc.relay=true (logged once per client)
 ```
+
+The warning appears only in a realm with Brute Force Detection on (with it off, Keycloak never
+calls the module), once per client on each Keycloak node since that node started, and for at
+most 1000 clients.
 
 A relay that sends no header (an older X3 or ircd) gives no such signal: check the attribute on
 every relay client yourself. Any other client that sends the header where it is ignored (a

@@ -136,6 +136,20 @@ class IrcBruteForceProtectorTest {
     }
 
     @Test
+    void debugLinesDoNotUseUpTheWarningsRoom() {
+        Fixture f = new Fixture().request(TOKEN, "password", "203.0.113.9", "198.51.100.4");
+        IrcBruteForceProtector p = f.protector(1);
+        f.client(client("web", true, "true"));
+        p.source(f.session, f.realm, null); // the one debug line there is room for
+        f.client(client("web2", true, "true"));
+        p.source(f.session, f.realm, null); // no room: not logged
+        assertEquals(1, debugs().size(), () -> texts(logged).toString());
+        f.client(client("plain", false, null));
+        p.source(f.session, f.realm, null);
+        assertEquals(1, warnings().size(), () -> "expected the warning although the debug set is full: " + texts(logged));
+    }
+
+    @Test
     void publicClientWithTheHeaderIsDebugOnly() {
         Fixture f = new Fixture().request(TOKEN, "password", "203.0.113.9", "198.51.100.4")
                 .client(client("web", true, "true"));
@@ -264,8 +278,14 @@ class IrcBruteForceProtectorTest {
         }
 
         IrcBruteForceProtector protector() {
+            return protector(10);
+        }
+
+        /** {@code debugRoom}: how many clients' debug lines are remembered. */
+        IrcBruteForceProtector protector(int debugRoom) {
             return new IrcBruteForceProtector(session, new IrcBruteForceProtector.Node(Settings.from(k -> null),
-                    new InFlight(10), new KeyLocks(4), new KeyLocks(4), ConcurrentHashMap.newKeySet(), new LogOnce(10)));
+                    new InFlight(10), new KeyLocks(4), new KeyLocks(4), ConcurrentHashMap.newKeySet(),
+                    new LogOnce(debugRoom), new LogOnce(10)));
         }
     }
 

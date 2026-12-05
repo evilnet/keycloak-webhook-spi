@@ -105,6 +105,7 @@ login() {
     case "$client" in
         relay) secret=(--data-urlencode client_secret=relay-secret) ;;
         plain) secret=(--data-urlencode client_secret=plain-secret) ;;
+        unmarked) secret=(--data-urlencode client_secret=unmarked-secret) ;;
     esac
     local header=() code=()
     [ -n "$addr" ] && header=(-H "X-IRC-Client-Address: $addr")
@@ -125,6 +126,7 @@ burst() {
     case "$client" in
         relay) secret=relay-secret ;;
         plain) secret=plain-secret ;;
+        unmarked) secret=unmarked-secret ;;
     esac
     docker exec "$runner" sh -c '
         url=$1 client=$2 secret=$3 password=$4
@@ -230,9 +232,10 @@ reset_counts() {
 #   console-unlock-releases-pair 203.0.113.21
 #   event-carries-source        203.0.113.30
 #   lock-ends                   203.0.113.31
+#   pool-ignores-quick-login    203.0.113.130-134
 #   password-grant-success-is-counted 203.0.113.60 (owner; detection-off's user is fourth)
 #   familiar-failures-keep-the-record 198.51.100.80 (made familiar first)
-#   familiar-failure-leaves-the-pool-clock 198.51.100.81 (made familiar first), 203.0.113.90
+#   familiar-failure-leaves-the-pool-clock 198.51.100.81 (made familiar first), 203.0.113.90-99
 #   detection-off               203.0.113.60
 #   otp-failure-never-disables  203.0.113.51 (user otpuser)
 #   permanent-lockout-not-applied 203.0.113.40
@@ -329,18 +332,20 @@ check_unmarked_relay_warns() {
     local name=unmarked-relay-warns r code i log lines
     start_runner unmarked && reset_counts || { fail $name "setup failed"; return; }
     r=$RUNNER
-    # plain is confidential and not marked: on the password grant its header is a warning (a relay
-    # someone forgot to mark), once per client. web is public: its header is debug only.
+    # unmarked is confidential and not marked, and no other check uses it (the warning is logged
+    # once per client, so a client another check used would prove nothing here): on the password
+    # grant its header is a warning (a relay someone forgot to mark), once. web is public: its
+    # header is debug only.
     for i in 1 2; do
-        code=$(login "$r" plain fifth right-password 203.0.113.11)
-        [ "$code" = 200 ] || { fail $name "setup: plain + header 203.0.113.11 returned $code, expected 200"; return; }
+        code=$(login "$r" unmarked fifth right-password 203.0.113.11)
+        [ "$code" = 200 ] || { fail $name "setup: unmarked + header 203.0.113.11 returned $code, expected 200"; return; }
     done
     code=$(login "$r" web fifth right-password 203.0.113.12)
     [ "$code" = 200 ] || { fail $name "setup: web + header 203.0.113.12 returned $code, expected 200"; return; }
     log=$(docker logs "$KC" 2>&1)
     lines=$(printf '%s\n' "$log" | grep -E ' WARN +\[net\.afternet\.keycloak\.bruteforce\.' \
-        | grep -F 'client plain in realm ircbf-check sent the X-IRC-Client-Address header' | grep -cF 'irc.relay=true')
-    [ "$lines" = 1 ] || { fail $name "expected one WARN for client plain naming irc.relay=true, found $lines: $(printf '%s\n' "$log" | grep -F 'client plain in realm' || echo none)"; return; }
+        | grep -F 'client unmarked in realm ircbf-check sent the X-IRC-Client-Address header' | grep -cF 'irc.relay=true')
+    [ "$lines" = 1 ] || { fail $name "expected one WARN for client unmarked naming irc.relay=true, found $lines: $(printf '%s\n' "$log" | grep -F 'client unmarked in realm' || echo none)"; return; }
     lines=$(printf '%s\n' "$log" | grep -E ' WARN +\[net\.afternet\.keycloak\.bruteforce\.' | grep -cF 'client web ')
     [ "$lines" = 0 ] || { fail $name "expected no WARN for the public client web, found: $(printf '%s\n' "$log" | grep -E ' WARN .*client web ')"; return; }
     lines=$(printf '%s\n' "$log" | grep -E ' DEBUG +\[net\.afternet\.keycloak\.bruteforce\.' \
@@ -619,7 +624,7 @@ check_event_carries_source() {
     pass $name
 }
 
-# Changes the realm, and puts the setting back whatever happens. The only check that sleeps: a lock
+# Changes the realm, and puts the setting back whatever happens. It sleeps: a lock
 # ending is a matter of time passing, so it sets Wait increment to 3 s (the pair's first lock is
 # then 3 s), waits 5 s, and expects the right password from the locked address to log in.
 check_lock_ends() {
@@ -693,38 +698,93 @@ check_familiar_failures_keep_the_record() {
     pass $name
 }
 
-# Changes the realm, and puts the setting back whatever happens.
+# Changes the realm, and puts the setting back whatever happens. It sleeps (9 s): the pool's clock
+# shows only in when the pool's count starts again, which is a matter of time passing.
 check_familiar_failure_leaves_the_pool_clock() {
-    local name=familiar-failure-leaves-the-pool-clock r code problem= back
+    local name=familiar-failure-leaves-the-pool-clock r code problem= back id
     start_runner poolclock && reset_counts || { fail $name "setup failed"; return; }
     r=$RUNNER
+    id=$(user_id owner)
     code=$(login "$r" relay owner right-password 198.51.100.81)
     [ "$code" = 200 ] || { fail $name "setup: owner's familiar login from 198.51.100.81 returned $code"; return; }
-    code=$(admin_send PUT "/admin/realms/$REALM" '{"quickLoginCheckMilliSeconds":60000}')
+    code=$(admin_send PUT "/admin/realms/$REALM" '{"maxDeltaTimeSeconds":8}')
     if [ "$code" = 204 ]; then
-        problem=$(pool_clock_steps "$r")
+        problem=$(pool_clock_steps "$r" "$id")
+    else
+        problem="setting Failure reset time to 8 s returned $code"
+    fi
+    back=$(admin_send PUT "/admin/realms/$REALM" '{"maxDeltaTimeSeconds":43200}')
+    [ "$back" = 204 ] || { fail $name "setting Failure reset time back to 43200 s returned $back${problem:+; also: $problem}"; return; }
+    [ -z "$problem" ] || { fail $name "$problem"; return; }
+    pass $name
+}
+
+# pool_clock_steps RUNNER OWNER-ID: prints what went wrong, or nothing. Failure reset time is 8 s.
+# Eight strangers' failures put the pool at 8 of 9. A familiar failure 5 s later sets the per-user
+# record's lastFailure (and keeps the record alive) but not the pool's clock. 4 s after that the
+# pool's last failure is more than 8 s old, so the next stranger's failure starts the pool's count
+# again at 1 and a new address logs in. Were the pool timed by the record's lastFailure (4 s old),
+# that failure would be the 9th and the pool would refuse the new address.
+pool_clock_steps() {
+    local r=$1 id=$2 code i failures
+    for i in 90 91 92 93 94 95 96 97; do
+        code=$(login "$r" relay owner wrong-password "203.0.113.$i")
+        [ "$code" = "$REFUSED" ] || { echo "wrong password from 203.0.113.$i returned $code, expected $REFUSED"; return; }
+    done
+    sleep 5
+    code=$(login "$r" relay owner wrong-password 198.51.100.81)
+    [ "$code" = "$REFUSED" ] || { echo "wrong password from familiar 198.51.100.81 returned $code, expected $REFUSED"; return; }
+    sleep 4
+    # The record must still be there with the 8: were it gone (the run too slow), the next failure
+    # would start at 1 for that reason and the check would prove nothing.
+    failures=$(status "$id" numFailures)
+    [ "$failures" = 8 ] || { echo "expected the per-user record still holding 8 strangers' failures before the last step, got numFailures=$failures (the run was too slow, or the familiar failure did not keep the record)"; return; }
+    code=$(login "$r" relay owner wrong-password 203.0.113.98)
+    [ "$code" = "$REFUSED" ] || { echo "wrong password from 203.0.113.98 returned $code, expected $REFUSED"; return; }
+    code=$(login "$r" relay owner right-password 203.0.113.99)
+    [ "$code" = 200 ] || { echo "expected the right password from new 203.0.113.99 to log in (the pool's count started again by its own clock; the familiar failure did not move it), got $code"; return; }
+}
+
+# Changes the realm, and puts the setting back whatever happens. Every other check runs with a
+# Quick Login Check of 1 ms, which never applies; this one sets it to 60 s, so that any two
+# failures of the run are "quick" however slowly the logins go (Keycloak's default is 1000 ms; the
+# rule is the same).
+check_pool_ignores_quick_login() {
+    local name=pool-ignores-quick-login r code problem= back
+    start_runner poolquick && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    code=$(admin_send PUT "/admin/realms/$REALM" '{"quickLoginCheckMilliSeconds":60000,"minimumQuickLoginWaitSeconds":60}')
+    if [ "$code" = 204 ]; then
+        problem=$(pool_quick_steps "$r")
     else
         problem="setting Quick Login Check to 60000 ms returned $code"
     fi
-    back=$(admin_send PUT "/admin/realms/$REALM" '{"quickLoginCheckMilliSeconds":1}')
+    back=$(admin_send PUT "/admin/realms/$REALM" '{"quickLoginCheckMilliSeconds":1,"minimumQuickLoginWaitSeconds":60}')
     [ "$back" = 204 ] || { fail $name "setting Quick Login Check back to 1 ms returned $back${problem:+; also: $problem}"; return; }
     [ -z "$problem" ] || { fail $name "$problem"; return; }
     pass $name
 }
 
-# pool_clock_steps RUNNER: prints what went wrong, or nothing. Quick Login Check is 60 s. A familiar
-# failure sets the per-user record's lastFailure but not the pool's clock, so the stranger's
-# failure right after it is the pool's first (no earlier pool failure: not quick) and the pair's
-# first at that address (not quick either): nothing locks. Were the pool timed by the record's
-# lastFailure, that failure would be quick and the pool would refuse the right password.
-pool_clock_steps() {
-    local r=$1 code
-    code=$(login "$r" relay owner wrong-password 198.51.100.81)
-    [ "$code" = "$REFUSED" ] || { echo "wrong password from familiar 198.51.100.81 returned $code, expected $REFUSED"; return; }
-    code=$(login "$r" relay owner wrong-password 203.0.113.90)
-    [ "$code" = "$REFUSED" ] || { echo "wrong password from 203.0.113.90 returned $code, expected $REFUSED"; return; }
-    code=$(login "$r" relay owner right-password 203.0.113.90)
-    [ "$code" = 200 ] || { echo "expected the right password from 203.0.113.90 to log in (the familiar failure did not make the pool's failure quick), got $code"; return; }
+# pool_quick_steps RUNNER: prints what went wrong, or nothing. Two strangers' failures close
+# together, from two addresses, do not lock the pool: a third new address logs in. The control:
+# two failures from ONE address do lock that address (the rule is on in the realm and applies to
+# each address's own count), and only that address.
+pool_quick_steps() {
+    local r=$1 code i
+    for i in 130 131; do
+        code=$(login "$r" relay owner wrong-password "203.0.113.$i")
+        [ "$code" = "$REFUSED" ] || { echo "wrong password from 203.0.113.$i returned $code, expected $REFUSED"; return; }
+    done
+    code=$(login "$r" relay owner right-password 203.0.113.132)
+    [ "$code" = 200 ] || { echo "expected the right password from new 203.0.113.132 to log in (two strangers' failures within the Quick Login Check do not lock the pool), got $code"; return; }
+    for i in 1 2; do
+        code=$(login "$r" relay owner wrong-password 203.0.113.133)
+        [ "$code" = "$REFUSED" ] || { echo "wrong password $i from 203.0.113.133 returned $code, expected $REFUSED"; return; }
+    done
+    code=$(login "$r" relay owner right-password 203.0.113.133)
+    [ "$code" = "$REFUSED" ] || { echo "control: expected the right password from 203.0.113.133 refused (two failures from one address within the Quick Login Check lock that address), got $code"; return; }
+    code=$(login "$r" relay owner right-password 203.0.113.134)
+    [ "$code" = 200 ] || { echo "expected the right password from new 203.0.113.134 to log in (the quick-login lock is 203.0.113.133's only), got $code"; return; }
 }
 
 # Changes the realm, and puts the setting back whatever happens.
@@ -824,7 +884,8 @@ CHECKS="provider-active stranger-locked-owner-open pool-caps-spread nonrelay-hea
 relay-no-header shared-is-unknown source-limit parallel-two-addresses browser-flow-header-ignored public-relay-not-relay
 pool-holds-under-burst spray-counts-under-burst pair-holds-under-burst familiar-sources-in-parallel
 console-shows-pair-lock console-unlock-releases-pair event-carries-source lock-ends password-grant-success-is-counted
-familiar-failures-keep-the-record familiar-failure-leaves-the-pool-clock detection-off otp-failure-never-disables
+familiar-failures-keep-the-record familiar-failure-leaves-the-pool-clock pool-ignores-quick-login
+detection-off otp-failure-never-disables
 permanent-lockout-not-applied"
 
 behaviour_layer() {

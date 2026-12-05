@@ -30,8 +30,10 @@ public class IrcBruteForceProtectorFactory implements BruteForceProtectorFactory
     private final KeyLocks userLocks = new KeyLocks(LOCK_STRIPES);
     private final KeyLocks sourceLocks = new KeyLocks(LOCK_STRIPES);
     private final Set<String> warnedRealms = ConcurrentHashMap.newKeySet();
-    /** Clients whose ignored address header has been logged; bounded, then it stops adding. */
+    /** Clients whose ignored address header has been logged at debug level; bounded, then it stops adding. */
     private final LogOnce ignoredHeaders = new LogOnce(MAX_LOGGED_CLIENTS);
+    /** Clients warned about as unmarked relays; a set of its own, bounded the same way. */
+    private final LogOnce unmarkedRelays = new LogOnce(MAX_LOGGED_CLIENTS);
     private IrcBruteForceProtector.Node node;
 
     @Override
@@ -44,7 +46,7 @@ public class IrcBruteForceProtectorFactory implements BruteForceProtectorFactory
         // A bad value throws here, which stops Keycloak's start with the setting named.
         Settings settings = Settings.from(config::get);
         node = new IrcBruteForceProtector.Node(settings, inFlight, userLocks, sourceLocks, warnedRealms,
-                ignoredHeaders);
+                ignoredHeaders, unmarkedRelays);
         String shared = config.get("sharedAddresses");
         log.infof("irc-brute-force: settings shared-addresses=%s pool-factor=%d familiar-ttl=%d source-limit=%d "
                 + "source-window=%d ipv6-prefix=%d",

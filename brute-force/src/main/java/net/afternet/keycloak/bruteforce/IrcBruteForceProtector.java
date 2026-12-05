@@ -46,12 +46,13 @@ final class IrcBruteForceProtector implements BruteForceProtector {
      * source) serialise each record's read-modify-write on this node; always user first, then source.
      * {@code warnedRealms} remembers which once-per-realm warnings have been logged (keyed by the
      * realm's id for Permanent Lockout, {@code second-factor/} and the id for the second-factor limit).
-     * {@code ignoredHeaders} remembers which clients' ignored address headers have been logged (the
-     * debug line keyed by the realm's id and the client id, the warning about an unmarked relay by
-     * {@code unmarked/} and the same).
+     * {@code ignoredHeaders} remembers which clients' ignored address headers have been logged at
+     * debug level, {@code unmarkedRelays} which clients the warning about an unmarked relay has been
+     * logged for (both keyed by the realm's id and the client id). Two sets, so debug lines never use
+     * up the warning's room.
      */
     record Node(Settings settings, InFlight inFlight, KeyLocks userLocks, KeyLocks sourceLocks,
-            Set<String> warnedRealms, LogOnce ignoredHeaders) {
+            Set<String> warnedRealms, LogOnce ignoredHeaders, LogOnce unmarkedRelays) {
     }
 
     private static final Logger log = Logger.getLogger(IrcBruteForceProtector.class);
@@ -141,7 +142,7 @@ final class IrcBruteForceProtector implements BruteForceProtector {
                 }
                 case POOL -> {
                     Counter before = RecordStore.pool(userRecord, index);
-                    Counter after = LockoutMath.fail(before, realmSettings.times(settings.poolFactor()), now);
+                    Counter after = LockoutMath.fail(before, realmSettings.pool(settings.poolFactor()), now);
                     RecordStore.storePool(userRecord, before, after);
                     index = Rules.afterPoolFailure(index, after);
                     if (Rules.locks(before, after, now)) {
@@ -361,7 +362,7 @@ final class IrcBruteForceProtector implements BruteForceProtector {
     private void logIgnoredHeader(RealmModel realm, ClientModel client, String path, KeycloakContext ctx) {
         if (client != null && RelayRequest.unmarkedRelay(path, realm.getName(), () -> grantType(ctx),
                 client.isPublicClient(), client.isBearerOnly(), client.getAttribute(RELAY_ATTRIBUTE))) {
-            if (node.ignoredHeaders().first("unmarked/" + realm.getId() + "/" + client.getClientId())) {
+            if (node.unmarkedRelays().first(realm.getId() + "/" + client.getClientId())) {
                 log.warnf("irc-brute-force: client %s in realm %s sent the %s header on a password grant but is not "
                         + "marked as a relay: the header is ignored and every login it sends is counted under the "
                         + "connection's address (the relay's own). If it is a relay, set the client attribute "

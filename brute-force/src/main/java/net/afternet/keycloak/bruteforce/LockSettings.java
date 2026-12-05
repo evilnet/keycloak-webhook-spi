@@ -4,9 +4,17 @@ package net.afternet.keycloak.bruteforce;
 public record LockSettings(int failureFactor, int waitIncrementSeconds, int maxFailureWaitSeconds,
         long quickLoginCheckMillis, int minimumQuickLoginWaitSeconds, int maxDeltaTimeSeconds,
         boolean multiple) {
-    /** A copy whose failure factor is multiplied by {@code factor} (the pool). */
-    public LockSettings times(int factor) {
+    /**
+     * The settings for the pool (all strangers of one user together): the failure factor multiplied
+     * by {@code factor}, and no quick-login rule. The pool's failures come from many places, so two
+     * of them close together say nothing about any one guesser, and with the rule a stranger could
+     * hold the pool locked with two requests a minute. Each address keeps the rule on its own count.
+     */
+    public LockSettings pool(int factor) {
         return new LockSettings(failureFactor * factor, waitIncrementSeconds, maxFailureWaitSeconds,
-                quickLoginCheckMillis, minimumQuickLoginWaitSeconds, maxDeltaTimeSeconds, multiple);
+                NEVER_QUICK, 0, maxDeltaTimeSeconds, multiple);
     }
+
+    /** A Quick Login Check no interval is below, whatever the clock does. */
+    static final long NEVER_QUICK = Long.MIN_VALUE;
 }
