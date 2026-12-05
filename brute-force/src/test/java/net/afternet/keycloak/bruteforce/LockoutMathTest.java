@@ -69,7 +69,13 @@ class LockoutMathTest {
         assertEquals(t / 1000 + 60, c.notBeforeSeconds());
     }
 
-    @Test void poolFactor() { assertEquals(9, S.times(3).failureFactor()); }
+    @Test void poolFactor() {
+        LockSettings pool = S.pool(3);
+        assertEquals(9, pool.failureFactor());
+        // everything else as the realm has it, except the quick-login rule
+        assertEquals(new LockSettings(9, S.waitIncrementSeconds(), S.maxFailureWaitSeconds(), LockSettings.NEVER_QUICK,
+                0, S.maxDeltaTimeSeconds(), S.multiple()), pool);
+    }
 
     @Test void zeroSettings() {
         for (LockSettings z : List.of(new LockSettings(0, 60, 900, 1000, 60, 43200, true),
