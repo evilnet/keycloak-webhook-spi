@@ -725,6 +725,9 @@ check_familiar_failure_leaves_the_pool_clock() {
 # pool's last failure is more than 8 s old, so the next stranger's failure starts the pool's count
 # again at 1 and a new address logs in. Were the pool timed by the record's lastFailure (4 s old),
 # that failure would be the 9th and the pool would refuse the new address.
+# Time budget: the familiar failure must come within 8 s of the eighth stranger's failure, and the
+# numFailures read within 8 s of the familiar failure (about 3 s of slack each beyond the sleeps);
+# a slower run fails at the numFailures guard and never passes for the wrong reason.
 pool_clock_steps() {
     local r=$1 id=$2 code i failures
     for i in 90 91 92 93 94 95 96 97; do
