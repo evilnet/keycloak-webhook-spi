@@ -19,8 +19,9 @@ What it does not do:
 - It never disables an account. A lock is always temporary.
 - Permanent lockout is not applied, even when the realm asks for it, and neither is the realm's
   second-factor failure limit (see [Realm settings](#realm-settings)).
-- A relay login without an address (an older X3 or ircd, or one that has no address to send) is
-  counted per account only, never under the relay's own address.
+- A login from a marked relay without an address (an older X3 or ircd, or one that has no
+  address to send) is counted per account only, never under the relay's own address. A relay
+  client that is not marked is another matter: see [Relay clients](#relay-clients).
 
 ## Install
 
@@ -39,6 +40,11 @@ checked against Keycloak 26.8.2 (both layers of the [upgrade check](#upgrading-k
 passes the interface layer. It does not build against 26.6 or older: 26.5 and older pass no
 credential type with a login outcome, and 26.6 passes one as a plain string. Before building for
 a version other than 26.8.2, run the upgrade check for it.
+
+Before the jar goes in, mark every relay client (the client X3 uses and the clients the fork
+ircds use) with `irc.relay` = `true`, as [Relay clients](#relay-clients) describes. The attribute
+does nothing without the jar, so it is safe to set first; a relay client that is still unmarked
+when the jar goes live has all its logins counted under its own address.
 
 1. Copy the jar into Keycloak's `providers/` directory, next to the existing
    `keycloak-webhook-spi` jar.
@@ -64,6 +70,21 @@ To confirm it is active:
   ```
   "Internal" means Keycloak may change this interface in any release. That is why the version is
   pinned and checked before every upgrade.
+
+Right after install:
+
+- Keycloak's own protector stored its counts and locks in the per-account record that the module
+  uses for all strangers together, and the module reads them that way the moment the jar is
+  live: an account Keycloak's own protector had locked is locked for all strangers, and right
+  after install everyone is a stranger. To start clean, unlock all users right after install
+  too, the same way as after removal (below).
+- Nobody is familiar anywhere yet. Until each owner's next successful password login, every
+  login is a first-time login: the protection is the per-account limit for all strangers
+  alone, and first-time logins for one account go one at a time (see
+  [Logins at the same moment](#logins-at-the-same-moment)), which a mass reconnect will meet.
+
+The same holds after a restart of a single-node Keycloak (see [Clusters](#clusters)), except that
+such a restart leaves no old records behind.
 
 To remove it:
 
@@ -132,8 +153,8 @@ The limit for one address across accounts is not a realm setting: it is `source-
 A relay is a Keycloak client that sends logins on behalf of IRC users: the client X3 uses and the
 clients the fork ircds use.
 
-- Give each relay client the attribute `irc.relay` = `true`. The admin console does not show
-  custom client attributes; set it with `kcadm.sh`:
+- Give each relay client the attribute `irc.relay` = `true`, before the jar goes in. The admin
+  console does not show custom client attributes; set it with `kcadm.sh`:
   ```sh
   kcadm.sh update clients/<client uuid> -r <realm> -s 'attributes."irc.relay"=true'
   ```
@@ -144,19 +165,56 @@ clients the fork ircds use.
   endpoint (`/realms/<realm>/protocol/openid-connect/token`), from a confidential client that
   authenticated in that request (with its secret), that is not bearer-only and that has
   `irc.relay` = `true`. Anywhere else the header is ignored and the login counts under the
-  connection's own address, as for any web login. The first time a client sends the header where
-  it is ignored, the module logs it at debug level, naming the client (seen with
-  `--log-level=INFO,net.afternet.keycloak.bruteforce:debug`).
+  connection's own address, as for any web login.
 - A relay client needs only *Direct access grants*. Turn *Standard flow*, *Implicit flow* and
   *OAuth 2.0 Device Authorization Grant* off.
+- On Keycloak 26.6 and newer, a client whose service account calls the admin REST API needs the
+  client scope `kc-admin-api`, or every admin call is answered 401; password logins are not
+  affected. X3 calls it (account look-ups, auto-create, writeback), and so does the fork ircd
+  (/REGISTER, certificate and SCRAM look-ups). Where the relay can ask for the scope, make it an
+  optional scope that only the service account's token requests: that keeps the admin API's
+  audience off end users' tokens. As a default scope it also lands on the tokens of end users
+  who log in through that client, where it grants nothing without admin roles.
+
+What a relay client that is not marked does once the jar is live: every login it sends counts
+under the relay's own address, as if all its users logged in from that one place. So:
+
+- A stranger's failures for an account, sent through that relay, lock that account for everyone
+  who logs in through that relay, the owner included.
+- `source-limit` failures in `source-window` from all users of that relay together (30 in ten
+  minutes with the defaults) lock the relay's address for every account it is not yet familiar
+  to. Right after install that is every account, so every password login through that relay is
+  refused until the window ends.
+
+When a confidential client that is not marked sends the header on the password grant, the module
+logs a warning, once per client:
+
+```
+WARN  [net.afternet.keycloak.bruteforce.IrcBruteForceProtector] (executor-thread-1) irc-brute-force: client <client id> in realm <realm> sent the X-IRC-Client-Address header on a password grant but is not marked as a relay: the header is ignored and every login it sends is counted under the connection's address (the relay's own). If it is a relay, set the client attribute irc.relay=true (logged once per client)
+```
+
+A relay that sends no header (an older X3 or ircd) gives no such signal: check the attribute on
+every relay client yourself. Any other client that sends the header where it is ignored (a
+public client, the browser login) is logged once per client at debug level, naming the client
+(seen with `--log-level=INFO,net.afternet.keycloak.bruteforce:debug`). Neither line contains the
+header's value.
+
+`irc.relay` is a grant of trust: a marked client chooses the source of every login it sends.
+Whoever can create or edit a confidential client in the realm (the `manage-clients` or
+`create-client` roles, or dynamic client registration where it is allowed) can make a relay and
+then pick the address each of its logins is counted under. And the address a relay sends is only
+as good as what its own gateways told it: an ircd passes on the address a WEBIRC gateway names,
+so every WEBIRC block is part of the same chain of trust.
 
 ## Shared addresses
 
 At some addresses many people log in from one address: IRCCloud, ZNC and other bouncer hosts,
-carrier-grade NAT, universities, Tor exits. A stranger there sits at the owner's familiar
-address, and one address's count would collect everyone's typos. List those ranges in
-`shared-addresses`. A login from a listed address counts as "address unknown": per account only,
-at the higher limit, with no per-address count and no familiar mark.
+carrier-grade NAT, universities, Tor exits, and loopback and local gateway addresses. Clients
+that reach an ircd from 127.0.0.1 (a local web gateway without WEBIRC, an onion service) all
+arrive as that one address. A stranger there sits at the owner's familiar address, and one
+address's count would collect everyone's typos. List those ranges in `shared-addresses`. A login
+from a listed address counts as "address unknown": per account only, at the higher limit, with no
+per-address count and no familiar mark.
 
 X3 has a matching list, `keycloak_fail_shared_sources` in its config, so that X3's own
 per-address limit skips the same addresses. The two lists are kept the same by hand.
@@ -189,15 +247,22 @@ is harmless without this module; it must be replace before the jar goes in.
   locked for that user. *Unlock* (or `DELETE /admin/realms/<realm>/attack-detection/brute-force/users/<user id>`)
   releases all of it for that user. *Unlock all users* (*Users*, the ⋮ menu in the toolbar)
   releases everyone. The status's last failure is the account's last failure from any address.
+  Its address (`lastIPFailure` in the REST answer) is the source the module counted it under:
+  `?` for an unknown source (a relay login without an address, or a shared address).
 - **Events.** With user events saved and `USER_DISABLED_BY_TEMPORARY_LOCKOUT` among the saved
   types, each lock is an event of that type whose `ipAddress` is the end user's address (for IRC
   logins, from the relay's header; an IPv6 address shows as its prefix in hex followed by
-  `/<ipv6-prefix>`, `/64` by default) and whose details say which count locked: `irc_bf_record` = `pair` (one address for one
+  `/<ipv6-prefix>`, `/64` by default; an unknown source shows as `?`) and whose details say which
+  count locked: `irc_bf_record` = `pair` (one address for one
   account), `pool` (all strangers for one account) or `source` (one address across accounts),
   with `num_failures` and `not_before`. Keycloak's own `LOGIN_ERROR` events still show the relay's
   address for IRC logins.
-- **Log.** Each refused login is logged at info level:
+- **Log.** Each refused login is logged at info level (`source=?` for an unknown source):
   `irc-brute-force: refused user=<id> source=<address> record=<pair|pool|source|in-flight> client=<client id>`.
+- **When a record cannot be written.** If storing a login's outcome fails, the module logs
+  `irc-brute-force: could not record a failed login for user <id> from <source>` or
+  `irc-brute-force: could not record a successful login for user <id> from <source>` at error
+  level, and counts nothing for that attempt, as Keycloak's own protector does.
 - **Source locks** (one address across accounts) have no manual release. They end by themselves
   `source-window` after that address's first counted failure.
 - One known edge: an unlock that happens while a failed login for that user is being recorded may
@@ -212,7 +277,9 @@ module does that only where it must:
   time.
 - First-time logins for one account go one at a time, and so do first-time logins from one
   address (across accounts). A login that arrives while another is being checked is refused like
-  a wrong password, nothing is counted, and it succeeds on retry.
+  a wrong password, nothing is counted, and a retry succeeds. On IRC through a fork ircd, that
+  ircd caches the refusal as a refused login for its negative-cache time (`SASL_NEGCACHE_TTL`,
+  60 s by default), so there the retry succeeds once that time has passed on that server.
 
 ## Upgrading Keycloak
 
@@ -228,7 +295,8 @@ The module uses an internal Keycloak interface, so:
    and `curlimages/curl:8.11.0`), quay.io (`quay.io/keycloak/keycloak:<new version>`) and Maven
    Central (that version's Keycloak jars and Maven's plugins). It takes three to four minutes and
    cleans up after itself: everything it creates is named `ircbf-check-<random>-…`, it publishes
-   no port and touches no other container.
+   no port and touches no other container. It leaves the images it pulled in Docker, and what
+   the build downloaded (that version's Keycloak jars, Maven's plugins) in `~/.m2`.
 3. Exit status 0: build the jar with `-Dkeycloak.version=<new version>` and install it with the
    new Keycloak. Anything else: do not upgrade yet, and follow
    [When a run fails](#when-a-run-fails).
@@ -244,8 +312,8 @@ What the two layers do:
 - **Behaviour** (a real server). Starts that version's official image with the jar and drives
   logins and the admin API through every rule in this README: the owner at a familiar address
   stays open while strangers are locked, relay headers count only where they should, the console
-  shows and releases locks, parallel logins, and so on. Run it alone with `--behaviour`; one check
-  with `--only <check name>`.
+  shows and releases locks, a lock ends when its time is up, parallel logins, and so on. Run it
+  alone with `--behaviour`; one check with `--only <check name>`.
 
 What the FAIL lines mean:
 
@@ -293,9 +361,9 @@ these steps in order:
       | `Details` | `REASON`, `NUM_FAILURES`, `NOT_BEFORE` |
       | `KeycloakTransactionManager` | `enlistAfterCompletion` |
       | `AbstractKeycloakTransaction` | `commitImpl`, `rollbackImpl` (the module overrides them) |
-      | `KeycloakContext` | `getClient()`, `getAuthenticationSession()`, `getRequestHeaders()`, `getConnection()`, `getUri()` (no argument), `getHttpRequest()` |
+      | `KeycloakContext` | `getClient()`, `getAuthenticationSession()`, `getConnection()`, `getUri()` (no argument), `getHttpRequest()` |
       | `KeycloakUriInfo` | `getPath()` (no argument) |
-      | `HttpRequest` | `getDecodedFormParameters()` |
+      | `HttpRequest` | `getDecodedFormParameters()`, `getHttpHeaders()` |
       | `ClientConnection` | `getRemoteAddr()` |
       | `Time` | `currentTimeMillis()` |
       | `BruteForceProtectorSpi` | none (Keycloak takes the option names and the warning from it; the behaviour layer's `provider-active` shows a change there) |
