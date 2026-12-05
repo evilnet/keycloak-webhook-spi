@@ -24,3 +24,6 @@ buildNumber.properties
 # OS
 .DS_Store
 Thumbs.db
+
+# Logs kept from brute-force/check-keycloak.sh runs
+check-run-*.log

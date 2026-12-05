@@ -1,6 +1,8 @@
 package net.afternet.keycloak.bruteforce;
 
+import jakarta.enterprise.context.ContextNotActiveException;
 import jakarta.ws.rs.core.HttpHeaders;
+import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.UriInfo;
 import java.time.Instant;
 import java.time.LocalDateTime;
@@ -44,7 +46,9 @@ final class IrcBruteForceProtector implements BruteForceProtector {
      * source) serialise each record's read-modify-write on this node; always user first, then source.
      * {@code warnedRealms} remembers which once-per-realm warnings have been logged (keyed by the
      * realm's id for Permanent Lockout, {@code second-factor/} and the id for the second-factor limit).
-     * {@code ignoredHeaders} remembers which clients' ignored address headers have been logged.
+     * {@code ignoredHeaders} remembers which clients' ignored address headers have been logged (the
+     * debug line keyed by the realm's id and the client id, the warning about an unmarked relay by
+     * {@code unmarked/} and the same).
      */
     record Node(Settings settings, InFlight inFlight, KeyLocks userLocks, KeyLocks sourceLocks,
             Set<String> warnedRealms, LogOnce ignoredHeaders) {
@@ -267,8 +271,10 @@ final class IrcBruteForceProtector implements BruteForceProtector {
             return false;
         }
         if (refused != null) {
-            // A refused attempt records no failure (Keycloak answers it without a password check),
-            // so it holds no slot: the next attempt need not wait for this request to end.
+            // On the password grant and the browser flow a refused attempt records no failure
+            // (Keycloak answers it without a password check), so it holds no slot: the next attempt
+            // need not wait for this request to end. Not so on the X.509 direct grant: its
+            // authenticator reports a refused attempt as a failure, and that failure is counted.
             node.inFlight().releaseAll(keys, owner);
             logRefusal(ctx, userId, src, refused.name().toLowerCase(Locale.ROOT));
             return true;
@@ -323,20 +329,22 @@ final class IrcBruteForceProtector implements BruteForceProtector {
 
     /**
      * The source of the current request (spec §4.3). The header counts only from a relay that
-     * authenticated in this request (see {@link RelayRequest#authenticatedRelay}).
+     * authenticated in this request (see {@link RelayRequest#authenticatedRelay}). With no HTTP
+     * request (a call from outside one), there is no path, no header and no connection address:
+     * the source is unknown.
      */
-    private Source source(KeycloakSession s, RealmModel realm, ClientConnection connection) {
+    Source source(KeycloakSession s, RealmModel realm, ClientConnection connection) {
         KeycloakContext ctx = s.getContext();
         ClientModel client = ctx.getClient();
-        boolean relay = client != null && RelayRequest.authenticatedRelay(requestPath(ctx), realm.getName(),
+        String path = requestPath(ctx);
+        HttpHeaders headers = requestHeaders(ctx);
+        String header = headers == null ? null : headers.getHeaderString(ADDRESS_HEADER);
+        boolean relay = client != null && RelayRequest.authenticatedRelay(path, realm.getName(),
                 () -> grantType(ctx), client.isPublicClient(), client.isBearerOnly(),
                 client.getAttribute(RELAY_ATTRIBUTE));
-        String header = null;
-        HttpHeaders headers = ctx.getRequestHeaders();
-        if (relay) {
-            header = headers == null ? null : headers.getHeaderString(ADDRESS_HEADER);
-        } else if (headers != null && headers.getHeaderString(ADDRESS_HEADER) != null) {
-            logIgnoredHeader(realm, client);
+        if (!relay && header != null) {
+            logIgnoredHeader(realm, client, path, ctx);
+            header = null;
         }
         ClientConnection conn = connection != null ? connection : ctx.getConnection();
         String address = conn == null ? null : conn.getRemoteAddr();
@@ -346,9 +354,22 @@ final class IrcBruteForceProtector implements BruteForceProtector {
     /**
      * A non-relay request (or a relay's request that did not authenticate it) carried the address
      * header: it is ignored. Logged once per client, by client id only: the header's value is the
-     * sender's own text.
+     * sender's own text. A confidential client that authenticated on the password grant but is not
+     * marked is most likely a relay someone forgot to mark, so that one is a warning; anything else
+     * (a public client, the browser flow, another grant) is logged at debug level.
      */
-    private void logIgnoredHeader(RealmModel realm, ClientModel client) {
+    private void logIgnoredHeader(RealmModel realm, ClientModel client, String path, KeycloakContext ctx) {
+        if (client != null && RelayRequest.unmarkedRelay(path, realm.getName(), () -> grantType(ctx),
+                client.isPublicClient(), client.isBearerOnly(), client.getAttribute(RELAY_ATTRIBUTE))) {
+            if (node.ignoredHeaders().first("unmarked/" + realm.getId() + "/" + client.getClientId())) {
+                log.warnf("irc-brute-force: client %s in realm %s sent the %s header on a password grant but is not "
+                        + "marked as a relay: the header is ignored and every login it sends is counted under the "
+                        + "connection's address (the relay's own). If it is a relay, set the client attribute "
+                        + "%s=true (logged once per client)", client.getClientId(), realm.getName(), ADDRESS_HEADER,
+                        RELAY_ATTRIBUTE);
+            }
+            return;
+        }
         if (!log.isDebugEnabled()) {
             return;
         }
@@ -359,14 +380,34 @@ final class IrcBruteForceProtector implements BruteForceProtector {
         }
     }
 
+    /** The HTTP request, or {@code null} when there is none (Keycloak's context throws then). */
+    private static HttpRequest request(KeycloakContext ctx) {
+        try {
+            return ctx.getHttpRequest();
+        } catch (ContextNotActiveException e) {
+            return null;
+        }
+    }
+
+    /** The request's headers, or {@code null} when there is no request. */
+    private static HttpHeaders requestHeaders(KeycloakContext ctx) {
+        HttpRequest request = request(ctx);
+        return request == null ? null : request.getHttpHeaders();
+    }
+
+    /** The request path relative to Keycloak's base URI, or {@code null} when there is no request. */
     private static String requestPath(KeycloakContext ctx) {
-        return ctx.getUri() == null ? null : ctx.getUri().getPath();
+        try {
+            return ctx.getUri().getPath();
+        } catch (ContextNotActiveException e) {
+            return null;
+        }
     }
 
     private static String grantType(KeycloakContext ctx) {
-        HttpRequest request = ctx.getHttpRequest();
-        return request == null || request.getDecodedFormParameters() == null ? null
-                : request.getDecodedFormParameters().getFirst("grant_type");
+        HttpRequest request = request(ctx);
+        MultivaluedMap<String, String> form = request == null ? null : request.getDecodedFormParameters();
+        return form == null ? null : form.getFirst("grant_type");
     }
 
     private static LockSettings lockSettings(RealmModel realm) {

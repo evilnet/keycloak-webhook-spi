@@ -215,6 +215,7 @@ reset_counts() {
 #   stranger-locked-owner-open  198.51.100.1 (familiar), 203.0.113.7
 #   pool-caps-spread            198.51.100.16 (familiar), 203.0.113.101-110
 #   nonrelay-header-ignored     203.0.113.9, 203.0.113.10, and its runner's own address
+#   unmarked-relay-warns        203.0.113.11, 203.0.113.12 (headers only), and its runner's own address
 #   relay-no-header             its runner's own address only
 #   shared-is-unknown           192.0.2.5
 #   source-limit                203.0.113.50
@@ -228,6 +229,7 @@ reset_counts() {
 #   console-shows-pair-lock     203.0.113.20
 #   console-unlock-releases-pair 203.0.113.21
 #   event-carries-source        203.0.113.30
+#   lock-ends                   203.0.113.31
 #   password-grant-success-is-counted 203.0.113.60 (owner; detection-off's user is fourth)
 #   familiar-failures-keep-the-record 198.51.100.80 (made familiar first)
 #   familiar-failure-leaves-the-pool-clock 198.51.100.81 (made familiar first), 203.0.113.90
@@ -313,13 +315,39 @@ check_nonrelay_header_ignored() {
     # Control: the lock is that connection's pair, not the whole user.
     code=$(login "$r" relay other right-password 203.0.113.10)
     [ "$code" = 200 ] || { fail $name "expected relay + header 203.0.113.10 to log in (only the connection's address is locked), got $code"; return; }
-    # The ignored header is logged once for the client, by client id, never with its value.
-    local log lines
+    # The ignored header is logged by client id, never with its value (how and how often:
+    # unmarked-relay-warns).
+    local log
     log=$(docker logs "$KC" 2>&1)
-    lines=$(printf '%s\n' "$log" | grep -c 'ignored the X-IRC-Client-Address header from client plain ')
-    [ "$lines" = 1 ] || { fail $name "expected the ignored header logged once (debug) for client plain, found $lines lines"; return; }
     if printf '%s\n' "$log" | grep -q '203\.0\.113\.9\b'; then
         fail $name "the header's value 203.0.113.9 appears in the Keycloak log: $(printf '%s\n' "$log" | grep '203\.0\.113\.9\b' | head -1)"; return
+    fi
+    pass $name
+}
+
+check_unmarked_relay_warns() {
+    local name=unmarked-relay-warns r code i log lines
+    start_runner unmarked && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    # plain is confidential and not marked: on the password grant its header is a warning (a relay
+    # someone forgot to mark), once per client. web is public: its header is debug only.
+    for i in 1 2; do
+        code=$(login "$r" plain fifth right-password 203.0.113.11)
+        [ "$code" = 200 ] || { fail $name "setup: plain + header 203.0.113.11 returned $code, expected 200"; return; }
+    done
+    code=$(login "$r" web fifth right-password 203.0.113.12)
+    [ "$code" = 200 ] || { fail $name "setup: web + header 203.0.113.12 returned $code, expected 200"; return; }
+    log=$(docker logs "$KC" 2>&1)
+    lines=$(printf '%s\n' "$log" | grep -E ' WARN +\[net\.afternet\.keycloak\.bruteforce\.' \
+        | grep -F 'client plain in realm ircbf-check sent the X-IRC-Client-Address header' | grep -cF 'irc.relay=true')
+    [ "$lines" = 1 ] || { fail $name "expected one WARN for client plain naming irc.relay=true, found $lines: $(printf '%s\n' "$log" | grep -F 'client plain in realm' || echo none)"; return; }
+    lines=$(printf '%s\n' "$log" | grep -E ' WARN +\[net\.afternet\.keycloak\.bruteforce\.' | grep -cF 'client web ')
+    [ "$lines" = 0 ] || { fail $name "expected no WARN for the public client web, found: $(printf '%s\n' "$log" | grep -E ' WARN .*client web ')"; return; }
+    lines=$(printf '%s\n' "$log" | grep -E ' DEBUG +\[net\.afternet\.keycloak\.bruteforce\.' \
+        | grep -cF 'ignored the X-IRC-Client-Address header from client web ')
+    [ "$lines" = 1 ] || { fail $name "expected the public client's ignored header logged once at debug level, found $lines lines"; return; }
+    if printf '%s\n' "$log" | grep -qE '203\.0\.113\.1[12]\b'; then
+        fail $name "a header's value appears in the Keycloak log: $(printf '%s\n' "$log" | grep -E '203\.0\.113\.1[12]\b' | head -1)"; return
     fi
     pass $name
 }
@@ -519,6 +547,10 @@ check_familiar_sources_in_parallel() {
     # Three rounds, each two wrong passwords from each familiar address, all four at once. A
     # familiar address has a slot of its own, so in every round at least one attempt per address
     # is let in and counted on its pair: after three rounds both pairs (limit 3) are locked.
+    # The guard is probabilistic: it shows the two addresses do not block each other only when
+    # their attempts actually overlap, which parallel curls make likely, not certain. A provider
+    # that serialised all of one user's familiar logins could pass a run whose attempts happened
+    # not to overlap.
     for round in 1 2 3; do
         out=$(burst "$r" relay wrong-password owner 198.51.100.64 owner 198.51.100.64 owner 198.51.100.65 owner 198.51.100.65)
         [ "$(printf '%s\n' "$out" | grep -c "^$REFUSED\$")" = 4 ] || { fail $name "round $round: expected 4 x $REFUSED, got: $(echo $out)"; return; }
@@ -585,6 +617,39 @@ check_event_carries_source() {
         | grep -qF '"irc_bf_record":"pair"' \
         || { fail $name "expected a USER_DISABLED_BY_TEMPORARY_LOCKOUT event for owner with ipAddress 203.0.113.30 and details.irc_bf_record pair, got: $(printf '%s\n' "$events" | grep -F 203.0.113.30 || echo none for that address)"; return; }
     pass $name
+}
+
+# Changes the realm, and puts the setting back whatever happens. The only check that sleeps: a lock
+# ending is a matter of time passing, so it sets Wait increment to 3 s (the pair's first lock is
+# then 3 s), waits 5 s, and expects the right password from the locked address to log in.
+check_lock_ends() {
+    local name=lock-ends r code problem= back
+    start_runner lockends && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    code=$(admin_send PUT "/admin/realms/$REALM" '{"waitIncrementSeconds":3}')
+    if [ "$code" = 204 ]; then
+        problem=$(lock_ends_steps "$r")
+    else
+        problem="setting Wait increment to 3 s returned $code"
+    fi
+    back=$(admin_send PUT "/admin/realms/$REALM" '{"waitIncrementSeconds":60}')
+    [ "$back" = 204 ] || { fail $name "setting Wait increment back to 60 s returned $back${problem:+; also: $problem}"; return; }
+    [ -z "$problem" ] || { fail $name "$problem"; return; }
+    pass $name
+}
+
+# lock_ends_steps RUNNER: prints what went wrong, or nothing.
+lock_ends_steps() {
+    local r=$1 code i
+    for i in 1 2 3; do
+        code=$(login "$r" relay other wrong-password 203.0.113.31)
+        [ "$code" = "$REFUSED" ] || { echo "wrong password $i from 203.0.113.31 returned $code, expected $REFUSED"; return; }
+    done
+    code=$(login "$r" relay other right-password 203.0.113.31)
+    [ "$code" = "$REFUSED" ] || { echo "expected the right password from 203.0.113.31 refused right after the third failure (pair locked for 3 s), got $code"; return; }
+    sleep 5
+    code=$(login "$r" relay other right-password 203.0.113.31)
+    [ "$code" = 200 ] || { echo "expected the right password from 203.0.113.31 to log in 5 s later (the 3 s lock over), got $code"; return; }
 }
 
 check_password_grant_success_is_counted() {
@@ -755,10 +820,10 @@ check_detection_off() {
     pass $name
 }
 
-CHECKS="provider-active stranger-locked-owner-open pool-caps-spread nonrelay-header-ignored relay-no-header
-shared-is-unknown source-limit parallel-two-addresses browser-flow-header-ignored public-relay-not-relay
+CHECKS="provider-active stranger-locked-owner-open pool-caps-spread nonrelay-header-ignored unmarked-relay-warns
+relay-no-header shared-is-unknown source-limit parallel-two-addresses browser-flow-header-ignored public-relay-not-relay
 pool-holds-under-burst spray-counts-under-burst pair-holds-under-burst familiar-sources-in-parallel
-console-shows-pair-lock console-unlock-releases-pair event-carries-source password-grant-success-is-counted
+console-shows-pair-lock console-unlock-releases-pair event-carries-source lock-ends password-grant-success-is-counted
 familiar-failures-keep-the-record familiar-failure-leaves-the-pool-clock detection-off otp-failure-never-disables
 permanent-lockout-not-applied"
 
@@ -855,9 +920,9 @@ org.keycloak.events.EventType USER_DISABLED_BY_TEMPORARY_LOCKOUT internal: the l
 org.keycloak.events.Details [[:space:]](REASON|NUM_FAILURES|NOT_BEFORE); internal: the lockout event detail names
 org.keycloak.models.KeycloakTransactionManager enlistAfterCompletion the same-moment slots are released when the request transaction ends
 org.keycloak.models.AbstractKeycloakTransaction (commit|rollback)Impl\( the release runs in these
-org.keycloak.models.KeycloakContext getClient\(|getAuthenticationSession\(|getRequestHeaders\(|getConnection\(|getUri\(|getHttpRequest\( where the relay decision and the source come from
+org.keycloak.models.KeycloakContext getClient\(|getAuthenticationSession\(|getConnection\(|getUri\(|getHttpRequest\( where the relay decision and the source come from
 org.keycloak.models.KeycloakUriInfo getPath\( the request path: token endpoint (relay) and admin API tests
-org.keycloak.http.HttpRequest getDecodedFormParameters\( the grant_type of the request (relay test)
+org.keycloak.http.HttpRequest getDecodedFormParameters\(|getHttpHeaders\( the grant_type of the request (relay test) and the request headers (the address header)
 org.keycloak.common.ClientConnection getRemoteAddr\( the connection address, the source of a non-relay login
 org.keycloak.common.util.Time currentTimeMillis\( the clock every record is timed with
 org.keycloak.representations.idm.RealmRepresentation$BruteForceStrategy - linear or multiple wait increase

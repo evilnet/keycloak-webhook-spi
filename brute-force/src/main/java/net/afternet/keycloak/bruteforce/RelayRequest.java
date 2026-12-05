@@ -26,11 +26,30 @@ public final class RelayRequest {
         if (publicClient || bearerOnly || !"true".equals(relayAttribute)) {
             return false;
         }
+        return passwordGrant(path, realmName, grantType);
+    }
+
+    /** The password grant at the realm's token endpoint; the form is read only at that endpoint. */
+    private static boolean passwordGrant(String path, String realmName, Supplier<String> grantType) {
         if (path == null || realmName == null
                 || !strip(path).equals("realms/" + realmName + "/protocol/openid-connect/token")) {
             return false;
         }
         return "password".equals(grantType.get());
+    }
+
+    /**
+     * Whether the client of this request is a confidential client on the password grant at the
+     * realm's token endpoint (so it authenticated, as a relay would) that is not marked
+     * {@code irc.relay=true}: a relay someone forgot to mark, if it sends the address header.
+     * Same parameters as {@link #authenticatedRelay}.
+     */
+    public static boolean unmarkedRelay(String path, String realmName, Supplier<String> grantType,
+            boolean publicClient, boolean bearerOnly, String relayAttribute) {
+        if (publicClient || bearerOnly || "true".equals(relayAttribute)) {
+            return false;
+        }
+        return passwordGrant(path, realmName, grantType);
     }
 
     /** Whether the request is a call to the admin REST API (the console's lock status, unlock, user update). */
