@@ -1,0 +1,18 @@
+public interface org.keycloak.models.UserLoginFailureModel {
+  public abstract int getFailedLoginNotBefore();
+  public abstract int getNumFailures();
+  public abstract int getNumSecondaryAuthFailures();
+  public abstract int getNumTemporaryLockouts();
+  public abstract java.lang.String getId();
+  public abstract java.lang.String getLastIPFailure();
+  public abstract java.lang.String getUserId();
+  public abstract long getLastFailure();
+  public abstract void clearFailures();
+  public abstract void clearPrimaryAndSecondaryAuthFailures();
+  public abstract void incrementFailures();
+  public abstract void incrementSecondaryAuthFailures();
+  public abstract void incrementTemporaryLockouts();
+  public abstract void setFailedLoginNotBefore(int);
+  public abstract void setLastFailure(long);
+  public abstract void setLastIPFailure(java.lang.String);
+}

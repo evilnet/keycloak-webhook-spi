@@ -1,0 +1,7 @@
+public class org.keycloak.services.managers.BruteForceProtectorSpi implements org.keycloak.provider.Spi {
+  public boolean isInternal();
+  public java.lang.Class<? extends org.keycloak.provider.Provider> getProviderClass();
+  public java.lang.Class<? extends org.keycloak.provider.ProviderFactory> getProviderFactoryClass();
+  public java.lang.String getName();
+  public org.keycloak.services.managers.BruteForceProtectorSpi();
+}

@@ -1,0 +1,4 @@
+public class org.keycloak.models.KeycloakUriInfo implements jakarta.ws.rs.core.UriInfo {
+  public java.lang.String getPath();
+  public java.lang.String getPath(boolean);
+}

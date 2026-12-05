@@ -1,0 +1,357 @@
+{
+  "realm": "ircbf-check",
+  "enabled": true,
+  "bruteForceProtected": true,
+  "permanentLockout": false,
+  "failureFactor": 3,
+  "waitIncrementSeconds": 60,
+  "maxFailureWaitSeconds": 900,
+  "maxDeltaTimeSeconds": 43200,
+  "quickLoginCheckMilliSeconds": 1,
+  "minimumQuickLoginWaitSeconds": 60,
+  "eventsEnabled": true,
+  "enabledEventTypes": [
+    "USER_DISABLED_BY_TEMPORARY_LOCKOUT",
+    "LOGIN",
+    "LOGIN_ERROR"
+  ],
+  "clients": [
+    {
+      "clientId": "relay",
+      "enabled": true,
+      "publicClient": false,
+      "bearerOnly": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "relay-secret",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "attributes": {
+        "irc.relay": "true"
+      }
+    },
+    {
+      "clientId": "relay-browser",
+      "enabled": true,
+      "publicClient": false,
+      "bearerOnly": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "relay-browser-secret",
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": [
+        "http://127.0.0.1/ircbf-callback"
+      ],
+      "attributes": {
+        "irc.relay": "true"
+      }
+    },
+    {
+      "clientId": "plain",
+      "enabled": true,
+      "publicClient": false,
+      "bearerOnly": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "plain-secret",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true
+    },
+    {
+      "clientId": "unmarked",
+      "enabled": true,
+      "publicClient": false,
+      "bearerOnly": false,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "unmarked-secret",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true
+    },
+    {
+      "clientId": "web",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "attributes": {
+        "irc.relay": "true"
+      }
+    }
+  ],
+  "users": [
+    {
+      "username": "otpuser",
+      "enabled": true,
+      "email": "otpuser@example.invalid",
+      "emailVerified": true,
+      "firstName": "Otp",
+      "lastName": "Check",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        },
+        {
+          "type": "otp",
+          "userLabel": "check",
+          "secretData": "{\"value\":\"ircbf-check-fixed-totp-secret\"}",
+          "credentialData": "{\"subType\":\"totp\",\"digits\":6,\"counter\":0,\"period\":30,\"algorithm\":\"HmacSHA1\"}"
+        }
+      ]
+    },
+    {
+      "username": "owner",
+      "enabled": true,
+      "email": "owner@example.invalid",
+      "emailVerified": true,
+      "firstName": "Owner",
+      "lastName": "Check",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "other",
+      "enabled": true,
+      "email": "other@example.invalid",
+      "emailVerified": true,
+      "firstName": "Other",
+      "lastName": "Check",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "third",
+      "enabled": true,
+      "email": "third@example.invalid",
+      "emailVerified": true,
+      "firstName": "Third",
+      "lastName": "Check",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "fourth",
+      "enabled": true,
+      "email": "fourth@example.invalid",
+      "emailVerified": true,
+      "firstName": "Fourth",
+      "lastName": "Check",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "fifth",
+      "enabled": true,
+      "email": "fifth@example.invalid",
+      "emailVerified": true,
+      "firstName": "Fifth",
+      "lastName": "Check",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "spray01",
+      "enabled": true,
+      "email": "spray01@example.invalid",
+      "emailVerified": true,
+      "firstName": "Spray",
+      "lastName": "Check01",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "spray02",
+      "enabled": true,
+      "email": "spray02@example.invalid",
+      "emailVerified": true,
+      "firstName": "Spray",
+      "lastName": "Check02",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "spray03",
+      "enabled": true,
+      "email": "spray03@example.invalid",
+      "emailVerified": true,
+      "firstName": "Spray",
+      "lastName": "Check03",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "spray04",
+      "enabled": true,
+      "email": "spray04@example.invalid",
+      "emailVerified": true,
+      "firstName": "Spray",
+      "lastName": "Check04",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "spray05",
+      "enabled": true,
+      "email": "spray05@example.invalid",
+      "emailVerified": true,
+      "firstName": "Spray",
+      "lastName": "Check05",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "spray06",
+      "enabled": true,
+      "email": "spray06@example.invalid",
+      "emailVerified": true,
+      "firstName": "Spray",
+      "lastName": "Check06",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "spray07",
+      "enabled": true,
+      "email": "spray07@example.invalid",
+      "emailVerified": true,
+      "firstName": "Spray",
+      "lastName": "Check07",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "spray08",
+      "enabled": true,
+      "email": "spray08@example.invalid",
+      "emailVerified": true,
+      "firstName": "Spray",
+      "lastName": "Check08",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "spray09",
+      "enabled": true,
+      "email": "spray09@example.invalid",
+      "emailVerified": true,
+      "firstName": "Spray",
+      "lastName": "Check09",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "spray10",
+      "enabled": true,
+      "email": "spray10@example.invalid",
+      "emailVerified": true,
+      "firstName": "Spray",
+      "lastName": "Check10",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "spray11",
+      "enabled": true,
+      "email": "spray11@example.invalid",
+      "emailVerified": true,
+      "firstName": "Spray",
+      "lastName": "Check11",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    },
+    {
+      "username": "spray12",
+      "enabled": true,
+      "email": "spray12@example.invalid",
+      "emailVerified": true,
+      "firstName": "Spray",
+      "lastName": "Check12",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "right-password",
+          "temporary": false
+        }
+      ]
+    }
+  ]
+}
