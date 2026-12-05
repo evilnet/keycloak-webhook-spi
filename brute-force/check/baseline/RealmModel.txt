@@ -4,6 +4,7 @@ public interface org.keycloak.models.RealmModel extends org.keycloak.models.Role
   public abstract int getFailureFactor();
   public abstract int getMaxDeltaTimeSeconds();
   public abstract int getMaxFailureWaitSeconds();
+  public abstract int getMaxSecondaryAuthFailures();
   public abstract int getMaxTemporaryLockouts();
   public abstract int getMinimumQuickLoginWaitSeconds();
   public abstract int getWaitIncrementSeconds();
@@ -14,6 +15,7 @@ public interface org.keycloak.models.RealmModel extends org.keycloak.models.Role
   public abstract void setFailureFactor(int);
   public abstract void setMaxDeltaTimeSeconds(int);
   public abstract void setMaxFailureWaitSeconds(int);
+  public abstract void setMaxSecondaryAuthFailures(int);
   public abstract void setMaxTemporaryLockouts(int);
   public abstract void setMinimumQuickLoginWaitSeconds(int);
   public abstract void setPermanentLockout(boolean);

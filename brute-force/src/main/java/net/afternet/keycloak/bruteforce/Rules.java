@@ -11,13 +11,13 @@ public final class Rules {
     /**
      * The index a failure is recorded under. Without the per-user record (a first failure, or an
      * admin cleared the user, which makes every earlier pair lock stale) or without an index (every
-     * pair record is stale already), a new generation with no lock.
+     * pair record is stale already), a new generation with no lock and no pool clock.
      */
     public static Index indexForFailure(Index stored, boolean userRecordExists, Supplier<String> newGeneration) {
         if (stored != null && userRecordExists) {
             return stored;
         }
-        return new Index(newGeneration.get(), 0);
+        return new Index(newGeneration.get(), 0, 0);
     }
 
     /** A pair record counts only under the index's generation; otherwise it is none. */
@@ -49,7 +49,21 @@ public final class Rules {
         if (!pairAfter.lockedAt(nowMillis) || pairAfter.notBeforeSeconds() <= index.pairLockedUntilSeconds()) {
             return index;
         }
-        return new Index(index.generation(), pairAfter.notBeforeSeconds());
+        return new Index(index.generation(), pairAfter.notBeforeSeconds(), index.poolLastFailureMillis());
+    }
+
+    /** The index after a pool failure: the pool's clock is that failure's time. */
+    public static Index afterPoolFailure(Index index, Counter poolAfter) {
+        return new Index(index.generation(), index.pairLockedUntilSeconds(), poolAfter.lastFailureMillis());
+    }
+
+    /**
+     * The pool counter: its count and lock end from Keycloak's per-user record, its last failure
+     * from the index ({@code 0} without one), never the per-user record's {@code lastFailure}, which
+     * every failure sets. The clock matters only to {@link LockoutMath#fail}; a lock check needs none.
+     */
+    public static Counter poolCounter(int failures, long notBeforeSeconds, Index index) {
+        return new Counter(failures, index == null ? 0 : index.poolLastFailureMillis(), notBeforeSeconds);
     }
 
     /**

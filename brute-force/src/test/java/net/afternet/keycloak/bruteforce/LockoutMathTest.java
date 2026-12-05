@@ -55,6 +55,20 @@ class LockoutMathTest {
         assertEquals(1, c.failures());
     }
 
+    /**
+     * 26.8.2 records the time of the failure that started the count again (26.4.7 cleared it, so
+     * the next failure was never quick and never reset): the next one is measured from it.
+     */
+    @Test void afterAResetTheNextFailureIsMeasuredFromIt() {
+        Counter c = Counter.NONE; long t = 1_000_000_000L;
+        c = fail(c, S, t); c = fail(c, S, t += 5000);
+        c = fail(c, S, t += 43_201_000L);               // reset: 1
+        assertEquals(t, c.lastFailureMillis());
+        c = fail(c, S, t += 500);                        // 2, below the factor, 500 ms later: quick
+        assertEquals(2, c.failures());
+        assertEquals(t / 1000 + 60, c.notBeforeSeconds());
+    }
+
     @Test void poolFactor() { assertEquals(9, S.times(3).failureFactor()); }
 
     @Test void zeroSettings() {

@@ -39,8 +39,17 @@ class RecordsTest {
 
     @Test
     void indexRoundTrip() {
-        Index i = new Index("g1", 1_000_120L);
+        Index i = new Index("g1", 1_000_120L, 0);
         assertEquals(i, Records.index(Records.encode(i)));
+        Index withPoolClock = new Index("g1", 1_000_120L, 999_000_123L);
+        assertEquals(withPoolClock, Records.index(Records.encode(withPoolClock)));
+    }
+
+    @Test
+    void indexWithoutAPoolClockReadsAsNone() {
+        // an index written before the pool clock moved here
+        assertEquals(new Index("g1", 5L, 0), Records.index(Map.of("gen", "g1", "until", "5")));
+        assertNull(Records.index(Map.of("gen", "g1", "until", "5", "pool", "soon")));
     }
 
     @Test

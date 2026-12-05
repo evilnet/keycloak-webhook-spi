@@ -29,6 +29,9 @@ CURL_IMAGE=curlimages/curl:8.11.0
 REALM=ircbf-check
 ADMIN_USER=admin
 ADMIN_PASSWORD=ircbf-check-admin
+# The password grant's answer to a wrong password and to a refused login alike (400 invalid_grant
+# since Keycloak 26.6; 26.5 and older answered 401).
+REFUSED=400
 
 usage() {
     echo "usage: $0 [--interface|--behaviour] [--only <check-name>] <keycloak-version>" >&2
@@ -95,19 +98,21 @@ start_runner() {
     docker run -d --name "$RUNNER" --network "$NET" --entrypoint sleep "$CURL_IMAGE" 3600 >/dev/null
 }
 
-# login RUNNER CLIENT USER PASSWORD [HEADER-ADDRESS]: prints the token endpoint's HTTP status.
+# login RUNNER CLIENT USER PASSWORD [HEADER-ADDRESS [ONE-TIME-CODE]]: prints the token endpoint's
+# HTTP status.
 login() {
-    local runner=$1 client=$2 user=$3 password=$4 addr=${5-} secret=()
+    local runner=$1 client=$2 user=$3 password=$4 addr=${5-} totp=${6-} secret=()
     case "$client" in
         relay) secret=(--data-urlencode client_secret=relay-secret) ;;
         plain) secret=(--data-urlencode client_secret=plain-secret) ;;
     esac
-    local header=()
+    local header=() code=()
     [ -n "$addr" ] && header=(-H "X-IRC-Client-Address: $addr")
+    [ -n "$totp" ] && code=(--data-urlencode "totp=$totp")
     docker exec "$runner" curl -s -o /dev/null -w '%{http_code}' --max-time 60 \
         "${header[@]+"${header[@]}"}" \
         --data-urlencode grant_type=password --data-urlencode "client_id=$client" "${secret[@]}" \
-        --data-urlencode "username=$user" --data-urlencode "password=$password" \
+        --data-urlencode "username=$user" --data-urlencode "password=$password" "${code[@]+"${code[@]}"}" \
         "http://$KC:8080/realms/$REALM/protocol/openid-connect/token"
 }
 
@@ -223,7 +228,11 @@ reset_counts() {
 #   console-shows-pair-lock     203.0.113.20
 #   console-unlock-releases-pair 203.0.113.21
 #   event-carries-source        203.0.113.30
+#   password-grant-success-is-counted 203.0.113.60 (owner; detection-off's user is fourth)
+#   familiar-failures-keep-the-record 198.51.100.80 (made familiar first)
+#   familiar-failure-leaves-the-pool-clock 198.51.100.81 (made familiar first), 203.0.113.90
 #   detection-off               203.0.113.60
+#   otp-failure-never-disables  203.0.113.51 (user otpuser)
 #   permanent-lockout-not-applied 203.0.113.40
 # Every check also runs curl from a container of its own, so the connection address is its own too.
 
@@ -263,10 +272,10 @@ check_stranger_locked_owner_open() {
     [ "$code" = 200 ] || { fail $name "setup: owner's familiar login from 198.51.100.1 returned $code"; return; }
     for i in 1 2 3; do
         code=$(login "$r" relay owner wrong-password 203.0.113.7)
-        [ "$code" = 401 ] || { fail $name "wrong password $i from 203.0.113.7 returned $code, expected 401"; return; }
+        [ "$code" = "$REFUSED" ] || { fail $name "wrong password $i from 203.0.113.7 returned $code, expected $REFUSED"; return; }
     done
     code=$(login "$r" relay owner right-password 203.0.113.7)
-    [ "$code" = 401 ] || { fail $name "expected the right password from 203.0.113.7 to be refused (pair locked), got $code"; return; }
+    [ "$code" = "$REFUSED" ] || { fail $name "expected the right password from 203.0.113.7 to be refused (pair locked), got $code"; return; }
     code=$(login "$r" relay owner right-password 198.51.100.1)
     [ "$code" = 200 ] || { fail $name "expected the owner at familiar 198.51.100.1 to log in, got $code"; return; }
     pass $name
@@ -280,14 +289,14 @@ check_pool_caps_spread() {
     [ "$code" = 200 ] || { fail $name "setup: owner's familiar login from 198.51.100.16 returned $code"; return; }
     for i in 101 102 103 104 105 106 107 108 109; do
         code=$(login "$r" relay owner wrong-password "203.0.113.$i")
-        [ "$code" = 401 ] || { fail $name "wrong password from 203.0.113.$i returned $code, expected 401"; return; }
+        [ "$code" = "$REFUSED" ] || { fail $name "wrong password from 203.0.113.$i returned $code, expected $REFUSED"; return; }
     done
     code=$(login "$r" relay owner right-password 203.0.113.110)
-    [ "$code" = 401 ] || { fail $name "expected the right password from a 10th address (203.0.113.110) to be refused (pool of 9 locked), got $code"; return; }
+    [ "$code" = "$REFUSED" ] || { fail $name "expected the right password from a 10th address (203.0.113.110) to be refused (pool of 9 locked), got $code"; return; }
     code=$(login "$r" relay owner right-password 198.51.100.16)
     [ "$code" = 200 ] || { fail $name "expected the owner at familiar 198.51.100.16 to log in while the pool is locked, got $code"; return; }
     code=$(login "$r" relay owner right-password 203.0.113.110)
-    [ "$code" = 401 ] || { fail $name "expected 203.0.113.110 still refused after the owner's success (nothing forgiven), got $code"; return; }
+    [ "$code" = "$REFUSED" ] || { fail $name "expected 203.0.113.110 still refused after the owner's success (nothing forgiven), got $code"; return; }
     pass $name
 }
 
@@ -297,10 +306,10 @@ check_nonrelay_header_ignored() {
     r=$RUNNER
     for i in 1 2 3; do
         code=$(login "$r" plain other wrong-password 203.0.113.9)
-        [ "$code" = 401 ] || { fail $name "wrong password $i (plain, header 203.0.113.9) returned $code, expected 401"; return; }
+        [ "$code" = "$REFUSED" ] || { fail $name "wrong password $i (plain, header 203.0.113.9) returned $code, expected $REFUSED"; return; }
     done
     code=$(login "$r" plain other right-password 203.0.113.10)
-    [ "$code" = 401 ] || { fail $name "expected plain + header 203.0.113.10 to be refused (all counted under the connection's address), got $code"; return; }
+    [ "$code" = "$REFUSED" ] || { fail $name "expected plain + header 203.0.113.10 to be refused (all counted under the connection's address), got $code"; return; }
     # Control: the lock is that connection's pair, not the whole user.
     code=$(login "$r" relay other right-password 203.0.113.10)
     [ "$code" = 200 ] || { fail $name "expected relay + header 203.0.113.10 to log in (only the connection's address is locked), got $code"; return; }
@@ -321,7 +330,7 @@ check_relay_no_header() {
     r=$RUNNER
     for i in 1 2 3; do
         code=$(login "$r" relay other wrong-password)
-        [ "$code" = 401 ] || { fail $name "wrong password $i (relay, no header) returned $code, expected 401"; return; }
+        [ "$code" = "$REFUSED" ] || { fail $name "wrong password $i (relay, no header) returned $code, expected $REFUSED"; return; }
     done
     code=$(login "$r" relay other right-password)
     [ "$code" = 200 ] || { fail $name "expected relay with no header to log in (unknown source: pool of 9, no pair), got $code"; return; }
@@ -336,7 +345,7 @@ check_shared_is_unknown() {
     r=$RUNNER
     for i in 1 2 3; do
         code=$(login "$r" relay other wrong-password 192.0.2.5)
-        [ "$code" = 401 ] || { fail $name "wrong password $i from 192.0.2.5 returned $code, expected 401"; return; }
+        [ "$code" = "$REFUSED" ] || { fail $name "wrong password $i from 192.0.2.5 returned $code, expected $REFUSED"; return; }
     done
     code=$(login "$r" relay other right-password 192.0.2.5)
     [ "$code" = 200 ] || { fail $name "expected 192.0.2.5 (shared: unknown source, no pair) to log in, got $code"; return; }
@@ -350,11 +359,11 @@ check_source_limit() {
     for u in owner other third fourth; do
         for i in 1 2; do
             code=$(login "$r" relay "$u" wrong-password 203.0.113.50)
-            [ "$code" = 401 ] || { fail $name "wrong password for $u from 203.0.113.50 returned $code, expected 401"; return; }
+            [ "$code" = "$REFUSED" ] || { fail $name "wrong password for $u from 203.0.113.50 returned $code, expected $REFUSED"; return; }
         done
     done
     code=$(login "$r" relay other right-password 203.0.113.50)
-    [ "$code" = 401 ] || { fail $name "expected 203.0.113.50 refused after 8 failures across 4 users (source-limit=8), got $code"; return; }
+    [ "$code" = "$REFUSED" ] || { fail $name "expected 203.0.113.50 refused after 8 failures across 4 users (source-limit=8), got $code"; return; }
     pass $name
 }
 
@@ -407,10 +416,10 @@ check_public_relay_not_relay() {
     # web is public and carries irc.relay=true: it never authenticates, so it is not a relay.
     for i in 1 2 3; do
         code=$(login "$r" web fourth wrong-password 203.0.113.120)
-        [ "$code" = 401 ] || { fail $name "wrong password $i (web, header 203.0.113.120) returned $code, expected 401"; return; }
+        [ "$code" = "$REFUSED" ] || { fail $name "wrong password $i (web, header 203.0.113.120) returned $code, expected $REFUSED"; return; }
     done
     code=$(login "$r" web fourth right-password 203.0.113.121)
-    [ "$code" = 401 ] || { fail $name "expected web + header 203.0.113.121 refused (all counted under the connection's address), got $code"; return; }
+    [ "$code" = "$REFUSED" ] || { fail $name "expected web + header 203.0.113.121 refused (all counted under the connection's address), got $code"; return; }
     code=$(login "$r" relay fourth right-password 203.0.113.121)
     [ "$code" = 200 ] || { fail $name "expected relay + header 203.0.113.121 to log in (only the connection's address is locked), got $code"; return; }
     pass $name
@@ -423,13 +432,13 @@ check_pool_holds_under_burst() {
     id=$(user_id other)
     for i in $(seq 161 200); do pairs+=(other "203.0.113.$i"); done
     out=$(burst "$r" relay wrong-password "${pairs[@]}")
-    [ "$(printf '%s\n' "$out" | grep -c '^401$')" = 40 ] || { fail $name "expected 40 refusals or wrong-password answers, got: $(echo $out)"; return; }
+    [ "$(printf '%s\n' "$out" | grep -c "^$REFUSED\$")" = 40 ] || { fail $name "expected 40 refusals or wrong-password answers, got: $(echo $out)"; return; }
     failures=$(status "$id" numFailures)
     [ -n "$failures" ] && [ "$failures" -ge 1 ] && [ "$failures" -le 9 ] \
         || { fail $name "expected 1 <= numFailures <= 9 (the pool limit) after 40 parallel strangers, got '$failures'"; return; }
     code=$(login "$r" relay other right-password 203.0.113.201)
     if [ "$failures" = 9 ]; then
-        [ "$code" = 401 ] || { fail $name "the pool reached 9: expected a 41st stranger refused, got $code"; return; }
+        [ "$code" = "$REFUSED" ] || { fail $name "the pool reached 9: expected a 41st stranger refused, got $code"; return; }
     else
         [ "$code" = 200 ] || { fail $name "the pool stayed at $failures: expected a 41st stranger to log in, got $code"; return; }
     fi
@@ -460,10 +469,10 @@ check_spray_counts_under_burst() {
         local args=()
         for i in 0 1 2; do args+=("${users[$(( (wave * 3 + i) % 12 ))]}" 203.0.113.70); done
         out=$(burst "$r" relay wrong-password "${args[@]}")
-        [ "$(printf '%s\n' "$out" | grep -c '^401$')" = 3 ] || { fail $name "wave $((wave + 1)): expected 3 x 401, got: $(echo $out)"; return; }
+        [ "$(printf '%s\n' "$out" | grep -c "^$REFUSED\$")" = 3 ] || { fail $name "wave $((wave + 1)): expected 3 x $REFUSED, got: $(echo $out)"; return; }
     done
     code=$(login "$r" relay fifth right-password 203.0.113.70)
-    [ "$code" = 401 ] || { fail $name "expected 203.0.113.70 refused for fifth (source-limit=8 reached under parallel failures), got $code"; return; }
+    [ "$code" = "$REFUSED" ] || { fail $name "expected 203.0.113.70 refused for fifth (source-limit=8 reached under parallel failures), got $code"; return; }
     sum=0
     for u in "${users[@]}"; do
         failures=$(status "$(user_id "$u")" numFailures)
@@ -482,10 +491,10 @@ check_pair_holds_under_burst() {
     # 12 failures from one stranger address: four waves of three at once.
     for wave in 1 2 3 4; do
         out=$(burst "$r" relay wrong-password third 203.0.113.80 third 203.0.113.80 third 203.0.113.80)
-        [ "$(printf '%s\n' "$out" | grep -c '^401$')" = 3 ] || { fail $name "wave $wave: expected 3 x 401, got: $(echo $out)"; return; }
+        [ "$(printf '%s\n' "$out" | grep -c "^$REFUSED\$")" = 3 ] || { fail $name "wave $wave: expected 3 x $REFUSED, got: $(echo $out)"; return; }
     done
     code=$(login "$r" relay third right-password 203.0.113.80)
-    [ "$code" = 401 ] || { fail $name "expected 203.0.113.80 refused (pair locked), got $code"; return; }
+    [ "$code" = "$REFUSED" ] || { fail $name "expected 203.0.113.80 refused (pair locked), got $code"; return; }
     # Bound: exactly the pair limit. An attempt takes the user's slot before it reads any record,
     # and the slot is freed only after the holder's failure is committed, so no attempt is let
     # through on a stale count: counting stops at 3. (The pool counts the same failures.)
@@ -512,11 +521,11 @@ check_familiar_sources_in_parallel() {
     # is let in and counted on its pair: after three rounds both pairs (limit 3) are locked.
     for round in 1 2 3; do
         out=$(burst "$r" relay wrong-password owner 198.51.100.64 owner 198.51.100.64 owner 198.51.100.65 owner 198.51.100.65)
-        [ "$(printf '%s\n' "$out" | grep -c '^401$')" = 4 ] || { fail $name "round $round: expected 4 x 401, got: $(echo $out)"; return; }
+        [ "$(printf '%s\n' "$out" | grep -c "^$REFUSED\$")" = 4 ] || { fail $name "round $round: expected 4 x $REFUSED, got: $(echo $out)"; return; }
     done
     for a in 198.51.100.64 198.51.100.65; do
         code=$(login "$r" relay owner right-password $a)
-        [ "$code" = 401 ] || { fail $name "expected the right password from $a refused (its pair locked), got $code"; return; }
+        [ "$code" = "$REFUSED" ] || { fail $name "expected the right password from $a refused (its pair locked), got $code"; return; }
     done
     disabled=$(status "$id" disabled)
     [ "$disabled" = true ] || { fail $name "expected the console to show the pair locks (disabled true), got '$disabled'"; return; }
@@ -532,7 +541,7 @@ check_console_shows_pair_lock() {
     id=$(user_id owner)
     for i in 1 2 3; do
         code=$(login "$r" relay owner wrong-password 203.0.113.20)
-        [ "$code" = 401 ] || { fail $name "wrong password $i from 203.0.113.20 returned $code, expected 401"; return; }
+        [ "$code" = "$REFUSED" ] || { fail $name "wrong password $i from 203.0.113.20 returned $code, expected $REFUSED"; return; }
     done
     # 3 of the pool's 9: only the pair lock can make the console say disabled.
     disabled=$(status "$id" disabled)
@@ -547,10 +556,10 @@ check_console_unlock_releases_pair() {
     id=$(user_id owner)
     for i in 1 2 3; do
         code=$(login "$r" relay owner wrong-password 203.0.113.21)
-        [ "$code" = 401 ] || { fail $name "wrong password $i from 203.0.113.21 returned $code, expected 401"; return; }
+        [ "$code" = "$REFUSED" ] || { fail $name "wrong password $i from 203.0.113.21 returned $code, expected $REFUSED"; return; }
     done
     code=$(login "$r" relay owner right-password 203.0.113.21)
-    [ "$code" = 401 ] || { fail $name "setup: expected the right password from 203.0.113.21 refused before the unlock (pair locked), got $code"; return; }
+    [ "$code" = "$REFUSED" ] || { fail $name "setup: expected the right password from 203.0.113.21 refused before the unlock (pair locked), got $code"; return; }
     disabled=$(status "$id" disabled)
     [ "$disabled" = true ] || { fail $name "setup: expected the console to show the lock before the unlock, got '$disabled'"; return; }
     code=$(admin_send DELETE "/admin/realms/$REALM/attack-detection/brute-force/users/$id")
@@ -569,13 +578,120 @@ check_event_carries_source() {
     id=$(user_id owner)
     for i in 1 2 3; do
         code=$(login "$r" relay owner wrong-password 203.0.113.30)
-        [ "$code" = 401 ] || { fail $name "wrong password $i from 203.0.113.30 returned $code, expected 401"; return; }
+        [ "$code" = "$REFUSED" ] || { fail $name "wrong password $i from 203.0.113.30 returned $code, expected $REFUSED"; return; }
     done
     events=$(admin_get "/admin/realms/$REALM/events?type=USER_DISABLED_BY_TEMPORARY_LOCKOUT&max=1000" | json_array_objects)
     printf '%s\n' "$events" | grep -F '"ipAddress":"203.0.113.30"' | grep -F "\"userId\":\"$id\"" \
         | grep -qF '"irc_bf_record":"pair"' \
         || { fail $name "expected a USER_DISABLED_BY_TEMPORARY_LOCKOUT event for owner with ipAddress 203.0.113.30 and details.irc_bf_record pair, got: $(printf '%s\n' "$events" | grep -F 203.0.113.30 || echo none for that address)"; return; }
     pass $name
+}
+
+check_password_grant_success_is_counted() {
+    local name=password-grant-success-is-counted r code round i
+    start_runner success && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    # A success Keycloak passed no counted credential type with would be ignored: the pair would
+    # reach 4 failures and lock (limit 3), and the last right password would be refused.
+    for round in 1 2; do
+        for i in 1 2; do
+            code=$(login "$r" relay owner wrong-password 203.0.113.60)
+            [ "$code" = "$REFUSED" ] || { fail $name "round $round: wrong password $i from 203.0.113.60 returned $code, expected $REFUSED"; return; }
+        done
+        code=$(login "$r" relay owner right-password 203.0.113.60)
+        [ "$code" = 200 ] || { fail $name "round $round: expected the right password from 203.0.113.60 to log in (the password-grant success before it cleared the pair), got $code"; return; }
+    done
+    pass $name
+}
+
+check_familiar_failures_keep_the_record() {
+    local name=familiar-failures-keep-the-record r code i id status failures last
+    start_runner keeprecord && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    id=$(user_id owner)
+    code=$(login "$r" relay owner right-password 198.51.100.80)
+    [ "$code" = 200 ] || { fail $name "setup: owner's familiar login from 198.51.100.80 returned $code"; return; }
+    # No other failure for owner since the reset: only familiar failures keep the per-user record
+    # alive (Keycloak 26.8 drops it at once while its lastFailure is 0, and the pair would start a
+    # new generation on every failure and never lock).
+    for i in 1 2 3; do
+        code=$(login "$r" relay owner wrong-password 198.51.100.80)
+        [ "$code" = "$REFUSED" ] || { fail $name "wrong password $i from 198.51.100.80 returned $code, expected $REFUSED"; return; }
+    done
+    code=$(login "$r" relay owner right-password 198.51.100.80)
+    [ "$code" = "$REFUSED" ] || { fail $name "expected the right password from familiar 198.51.100.80 refused (its pair locked), got $code"; return; }
+    status=$(admin_get "/admin/realms/$REALM/attack-detection/brute-force/users/$id")
+    last=$(printf '%s' "$status" | first_value lastFailure)
+    failures=$(printf '%s' "$status" | first_value numFailures)
+    [ -n "$last" ] && [ "$last" != 0 ] || { fail $name "expected the per-user record kept (lastFailure non-zero), got: $status"; return; }
+    [ "$failures" = 0 ] || { fail $name "expected numFailures 0 (familiar failures never count on the pool), got: $status"; return; }
+    pass $name
+}
+
+# Changes the realm, and puts the setting back whatever happens.
+check_familiar_failure_leaves_the_pool_clock() {
+    local name=familiar-failure-leaves-the-pool-clock r code problem= back
+    start_runner poolclock && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    code=$(login "$r" relay owner right-password 198.51.100.81)
+    [ "$code" = 200 ] || { fail $name "setup: owner's familiar login from 198.51.100.81 returned $code"; return; }
+    code=$(admin_send PUT "/admin/realms/$REALM" '{"quickLoginCheckMilliSeconds":60000}')
+    if [ "$code" = 204 ]; then
+        problem=$(pool_clock_steps "$r")
+    else
+        problem="setting Quick Login Check to 60000 ms returned $code"
+    fi
+    back=$(admin_send PUT "/admin/realms/$REALM" '{"quickLoginCheckMilliSeconds":1}')
+    [ "$back" = 204 ] || { fail $name "setting Quick Login Check back to 1 ms returned $back${problem:+; also: $problem}"; return; }
+    [ -z "$problem" ] || { fail $name "$problem"; return; }
+    pass $name
+}
+
+# pool_clock_steps RUNNER: prints what went wrong, or nothing. Quick Login Check is 60 s. A familiar
+# failure sets the per-user record's lastFailure but not the pool's clock, so the stranger's
+# failure right after it is the pool's first (no earlier pool failure: not quick) and the pair's
+# first at that address (not quick either): nothing locks. Were the pool timed by the record's
+# lastFailure, that failure would be quick and the pool would refuse the right password.
+pool_clock_steps() {
+    local r=$1 code
+    code=$(login "$r" relay owner wrong-password 198.51.100.81)
+    [ "$code" = "$REFUSED" ] || { echo "wrong password from familiar 198.51.100.81 returned $code, expected $REFUSED"; return; }
+    code=$(login "$r" relay owner wrong-password 203.0.113.90)
+    [ "$code" = "$REFUSED" ] || { echo "wrong password from 203.0.113.90 returned $code, expected $REFUSED"; return; }
+    code=$(login "$r" relay owner right-password 203.0.113.90)
+    [ "$code" = 200 ] || { echo "expected the right password from 203.0.113.90 to log in (the familiar failure did not make the pool's failure quick), got $code"; return; }
+}
+
+# Changes the realm, and puts the setting back whatever happens.
+check_otp_failure_never_disables() {
+    local name=otp-failure-never-disables r code id problem= back warnings
+    start_runner otp && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    id=$(user_id otpuser)
+    code=$(admin_send PUT "/admin/realms/$REALM" '{"maxSecondaryAuthFailures":2}')
+    if [ "$code" = 204 ]; then
+        problem=$(otp_failure_steps "$r" "$id")
+    else
+        problem="setting the second-factor failure limit to 2 returned $code"
+    fi
+    back=$(admin_send PUT "/admin/realms/$REALM" '{"maxSecondaryAuthFailures":0}')
+    [ "$back" = 204 ] || { fail $name "setting the second-factor failure limit back to 0 returned $back${problem:+; also: $problem}"; return; }
+    [ -z "$problem" ] || { fail $name "$problem"; return; }
+    warnings=$(docker logs "$KC" 2>&1 | grep -c 'irc-brute-force: realm ircbf-check has a second-factor failure limit')
+    [ "$warnings" = 1 ] || { fail $name "expected the provider's warning about the second-factor limit exactly once in the Keycloak log, found it $warnings times"; return; }
+    pass $name
+}
+
+# otp_failure_steps RUNNER OTPUSER-ID: prints what went wrong, or nothing.
+otp_failure_steps() {
+    local r=$1 id=$2 code i enabled
+    # The right password with a wrong code: refused only if the direct grant asks for a code.
+    for i in 1 2 3; do
+        code=$(login "$r" relay otpuser right-password 203.0.113.51 000000)
+        [ "$code" = "$REFUSED" ] || { echo "right password with wrong code $i from 203.0.113.51 returned $code, expected $REFUSED (200: the direct grant did not ask otpuser for a code)"; return; }
+    done
+    enabled=$(admin_get "/admin/realms/$REALM/users/$id" | first_value enabled)
+    [ "$enabled" = true ] || { echo "expected otpuser still enabled after 3 failed codes with a second-factor limit of 2, got enabled '$enabled'"; return; }
 }
 
 # Runs last: it changes the realm, and puts the setting back whatever happens.
@@ -603,10 +719,10 @@ permanent_lockout_steps() {
     local r=$1 id=$2 code i enabled
     for i in 1 2 3 4 5; do
         code=$(login "$r" relay third wrong-password 203.0.113.40)
-        [ "$code" = 401 ] || { echo "wrong password $i from 203.0.113.40 returned $code, expected 401"; return; }
+        [ "$code" = "$REFUSED" ] || { echo "wrong password $i from 203.0.113.40 returned $code, expected $REFUSED"; return; }
     done
     code=$(login "$r" relay third right-password 203.0.113.40)
-    [ "$code" = 401 ] || { echo "expected the right password from 203.0.113.40 refused (the temporary pair lock still applies), got $code"; return; }
+    [ "$code" = "$REFUSED" ] || { echo "expected the right password from 203.0.113.40 refused (the temporary pair lock still applies), got $code"; return; }
     enabled=$(admin_get "/admin/realms/$REALM/users/$id" | first_value enabled)
     [ "$enabled" = true ] || { echo "expected third still enabled after 5 failures with Permanent Lockout on, got enabled '$enabled'"; return; }
 }
@@ -620,9 +736,9 @@ check_detection_off() {
     [ "$code" = 204 ] || { fail $name "turning detection off returned $code"; return; }
     for i in 1 2 3 4 5; do
         code=$(login "$r" relay fourth wrong-password 203.0.113.60)
-        [ "$code" = 401 ] || { fail $name "wrong password $i from 203.0.113.60 returned $code, expected 401"; break; }
+        [ "$code" = "$REFUSED" ] || { fail $name "wrong password $i from 203.0.113.60 returned $code, expected $REFUSED"; break; }
     done
-    if [ "$code" = 401 ]; then
+    if [ "$code" = "$REFUSED" ]; then
         code=$(login "$r" relay fourth right-password 203.0.113.60)
         [ "$code" = 200 ] || fail $name "expected the right password to log in with detection off, got $code"
     fi
@@ -642,7 +758,8 @@ check_detection_off() {
 CHECKS="provider-active stranger-locked-owner-open pool-caps-spread nonrelay-header-ignored relay-no-header
 shared-is-unknown source-limit parallel-two-addresses browser-flow-header-ignored public-relay-not-relay
 pool-holds-under-burst spray-counts-under-burst pair-holds-under-burst familiar-sources-in-parallel
-console-shows-pair-lock console-unlock-releases-pair event-carries-source detection-off
+console-shows-pair-lock console-unlock-releases-pair event-carries-source password-grant-success-is-counted
+familiar-failures-keep-the-record familiar-failure-leaves-the-pool-clock detection-off otp-failure-never-disables
 permanent-lockout-not-applied"
 
 behaviour_layer() {
@@ -731,8 +848,8 @@ org.keycloak.services.managers.BruteForceProtectorSpi - the SPI name behind the 
 org.keycloak.models.UserLoginFailureProvider - the per-user record that holds the pool, and that the console reads and removes
 org.keycloak.models.UserLoginFailureModel - the pool counter fields in the per-user record
 org.keycloak.models.SingleUseObjectProvider - where pair, familiar, source and index records live, with their lifespans
-org.keycloak.models.RealmModel BruteForce|PermanentLockout|FailureFactor|WaitIncrement|QuickLogin|MaxFailureWait|MaxDeltaTime|MaxTemporaryLockouts the realm Brute Force Detection settings the provider reads
-org.keycloak.models.utils.KeycloakModelUtils runJobInTransaction internal: records are written in their own transaction, committed before the call returns
+org.keycloak.models.RealmModel BruteForce|PermanentLockout|FailureFactor|WaitIncrement|QuickLogin|MaxFailureWait|MaxDeltaTime|MaxTemporaryLockouts|MaxSecondaryAuthFailures the realm Brute Force Detection settings the provider reads
+org.keycloak.models.utils.KeycloakModelUtils [[:space:]]runJobInTransaction\( internal: records are written in their own transaction, committed before the call returns
 org.keycloak.events.EventBuilder EventBuilder\(|[[:space:]](event|ipAddress|user|detail|success)\( internal: the lockout event and its fields
 org.keycloak.events.EventType USER_DISABLED_BY_TEMPORARY_LOCKOUT internal: the lockout event type
 org.keycloak.events.Details [[:space:]](REASON|NUM_FAILURES|NOT_BEFORE); internal: the lockout event detail names
