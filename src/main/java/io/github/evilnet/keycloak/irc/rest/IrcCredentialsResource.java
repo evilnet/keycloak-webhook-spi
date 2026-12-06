@@ -1,5 +1,6 @@
 package io.github.evilnet.keycloak.irc.rest;
 
+import io.github.evilnet.keycloak.irc.certfp.IrcCertfpCredentialProvider;
 import io.github.evilnet.keycloak.irc.ecdsa.IrcEcdsaCredentialProvider;
 import io.github.evilnet.keycloak.irc.scram.IrcScramCredentialProvider;
 import io.github.evilnet.keycloak.irc.scram.ScramVerifier;
@@ -28,6 +29,10 @@ import org.keycloak.services.managers.BruteForceProtector;
  * ({@link LoginTriggers}).  The caller needs a bearer token carrying the realm
  * role {@value #ROLE}.  The response holds the SCRAM StoredKey/ServerKey, so it is never cached
  * and never logged.
+ *
+ * <p>{@code certFingerprints} lists the SHA-256 of each of the user's certificates, computed from the
+ * {@code irc-certfp} credentials (never from the {@code x509_fingerprints} attribute, which is only the
+ * search index): an IRC server accepts a certificate login only when the presented SHA-256 is in it.</p>
  */
 public class IrcCredentialsResource {
 
@@ -72,6 +77,7 @@ public class IrcCredentialsResource {
             scram.ifPresent(v -> body.put("scram", scramBody(v)));
         }
         new IrcEcdsaCredentialProvider(session).current(user).ifPresent(pem -> body.put("ecdsaPublicKey", pem));
+        body.put("certFingerprints", new IrcCertfpCredentialProvider(session).sha256s(user));
         return RoleGate.reply(Response.Status.OK, body);
     }
 

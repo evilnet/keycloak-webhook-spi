@@ -3,6 +3,7 @@ package io.github.evilnet.keycloak.irc.login;
 import io.github.evilnet.keycloak.shim.login.CredentialSyncStepFactory;
 import io.github.evilnet.keycloak.shim.login.LoginStepHook;
 import io.github.evilnet.keycloak.shim.login.LoginStepHookFactory;
+import io.github.evilnet.keycloak.irc.certfp.IrcCertfpCredentialProvider;
 import io.github.evilnet.keycloak.irc.ecdsa.IrcEcdsaCredentialProvider;
 import java.util.Set;
 import org.keycloak.Config;
@@ -33,7 +34,7 @@ public class IrcCredentialSyncAuthenticatorFactory implements LoginStepHookFacto
 
     @Override
     public Set<String> optionalReferenceCategories() {
-        return Set.of(IrcEcdsaCredentialProvider.TYPE);
+        return Set.of(IrcEcdsaCredentialProvider.TYPE, IrcCertfpCredentialProvider.TYPE);
     }
 
     @Override
