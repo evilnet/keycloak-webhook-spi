@@ -16,8 +16,8 @@ A reusable Keycloak extension that sends admin and user events to configurable w
 ### Build
 
 ```bash
+mvn -f shim/pom.xml clean install      # the shim jar first (see "The shim jar"); the webhook jar compiles against it
 mvn clean package                      # the webhook jar
-mvn -f shim/pom.xml clean package      # the shim jar (see "The shim jar")
 ```
 
 ### Deploy
@@ -173,9 +173,20 @@ without the provider that a stored value names, Keycloak cannot use that value. 
 Keycloak's provider interfaces (nothing from `keycloak-services`); the ones it uses have gained
 methods between Keycloak 15 and 26.8 but lost or changed none.
 
-For now it holds the two legacy password hash providers below.  Install it next to the other jar
-and keep it installed for as long as a password stored as `x3-md5` or `ldap-ssha` remains; without
-it such a password is refused as wrong.
+It holds:
+
+- **the `scramSha256` password policy.**  Keycloak parses a realm's password policy whenever it
+  loads the realm.  With `scramSha256` in the policy and no jar providing it, Keycloak 26.4
+  answers every request to that realm with 500, the admin API for the realm included, and
+  Keycloak 26.8 does not start at all (`Password policy not found`).  The policy here never
+  refuses a password.  It hands each password set to the webhook jar, which makes the SCRAM
+  verifier; when the webhook jar is not loaded, or fails, it logs a warning and does nothing;
+- **the two legacy password hash providers** below.  Without them a password stored as `x3-md5`
+  or `ldap-ssha` is refused as wrong.
+
+So the shim jar must always be installed.  The webhook jar may be taken out and put back: the
+realm keeps working meanwhile, and a password set in that time has no SCRAM verifier until it is
+set again.  Both states were tried on Keycloak 26.4.7 and 26.8.2.
 
 ## Legacy password hashes
 
@@ -348,7 +359,7 @@ services:
       - ./keycloak-webhook-spi:/build
       - keycloak_providers:/providers
     command: >
-      sh -c "cd /build && mvn -q package -DskipTests && mvn -q -f shim/pom.xml package -DskipTests &&
+      sh -c "cd /build && mvn -q -f shim/pom.xml install -DskipTests && mvn -q package -DskipTests &&
              cp target/*.jar shim/target/*.jar /providers/"
 
   keycloak:
@@ -389,8 +400,8 @@ Set `send-all-events=true` and configure multiple webhook targets via comma-sepa
 ### Running Tests
 
 ```bash
+mvn -f shim/pom.xml install                 # the shim jar: its tests, and installed for the next line
 mvn test                                    # the webhook jar
-mvn -f shim/pom.xml test                    # the shim jar
 python3 -m unittest tools/tests/test_*.py   # the tools
 ```
 
