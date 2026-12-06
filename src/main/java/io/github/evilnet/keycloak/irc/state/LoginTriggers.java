@@ -13,7 +13,7 @@ import org.keycloak.sessions.RootAuthenticationSessionModel;
 
 /**
  * The account state a login would find, for a caller that is not a login: the read endpoint, which
- * answers for SCRAM logins, which never reach the password grant.
+ * answers for SCRAM and ECDSA logins that never reach the password grant.
  *
  * <p>Keycloak decides some required actions only at login, by running each action's trigger on the
  * login's authentication session (VERIFY_EMAIL for an unverified email in a realm that verifies

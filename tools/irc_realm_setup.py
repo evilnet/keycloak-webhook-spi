@@ -31,7 +31,7 @@ and never prints a step's configuration.  Run it first on a realm whose flows we
 A client that overrides a flow does not use the realm's: the tool does not set such a flow up.
 
 Before anything else it checks that Keycloak has both jars' providers loaded (the shim jar's
-password policy and login steps, the webhook jar's hooks behind them and its credential type),
+password policy and login steps, the webhook jar's hooks behind them and its credential types),
 and exits 1 naming the missing ones if not: without the shim jar the flow steps cannot be added,
 and without the webhook jar they would do nothing.
 
@@ -39,6 +39,9 @@ A run that stopped part-way (a lost connection, a refusal) can simply be run aga
 as a copy that the realm does not bind yet is taken over when it is a copy of the bound flow (the
 same steps, with or without IRC steps): its IRC steps are put in place and it is bound.  A flow of
 that name with other steps is somebody else's: the tool exits 1 before changing anything.
+
+Registers and enables the required action `irc-ecdsa-enroll` (not a default action), with which
+a user adds an ECDSA key from the account page.
 
 With --drop-legacy-scram-attributes, also removes the SCRAM verifier user attributes of earlier
 versions (scram_sha256_*, x3_scram_*) from every user and prints how many users it changed.  A user
@@ -77,6 +80,9 @@ FLOW_COPIES = (
     ("irc browser", "browserFlow", "auth-username-password-form", AFTER_PASSWORD, (SYNC_STEP,)),
 )
 
+ECDSA_ENROLL = "irc-ecdsa-enroll"
+ECDSA_ENROLL_NAME = "IRC: add an ECDSA key"
+
 # The providers the set-up relies on, by the SPI the server info lists them under.  The shim jar
 # brings the names a realm's data carries (the password policy, the login steps); the webhook jar
 # brings what they do (its hooks, listed under the shim's own SPIs) and everything else.
@@ -87,7 +93,9 @@ REQUIRED_PROVIDERS = (
     ("irc-scram-policy-hook", "module"),
     ("irc-login-step-hook", ACCOUNT_STATE_STEP),
     ("irc-login-step-hook", SYNC_STEP),
+    ("required-action", ECDSA_ENROLL),
     ("credential", "irc-scram-sha256"),
+    ("credential", "irc-ecdsa-pubkey"),
 )
 # SPIs whose provider ids repeat a name of another SPI: named with the SPI in a message.
 _HOOK_SPIS = ("irc-scram-policy-hook", "irc-login-step-hook")
@@ -133,6 +141,19 @@ def ensure_role(session, realm, service_client=None):
         missing = [{"id": role["id"], "name": role["name"]} for role in roles if role["name"] not in held]
         if missing:
             session.request("POST", mappings, missing)
+
+
+def ensure_required_action(session, realm):
+    """Register the irc-ecdsa-enroll required action if missing; make it enabled and not a default action."""
+    r = _q(realm)
+    path = "/admin/realms/%s/authentication/required-actions/%s" % (r, _q(ECDSA_ENROLL))
+    status, action = session.request("GET", path, ok=(200, 404))
+    if status == 404:
+        session.request("POST", "/admin/realms/%s/authentication/register-required-action" % r,
+                        {"providerId": ECDSA_ENROLL, "name": ECDSA_ENROLL_NAME})
+        _, action = session.request("GET", path)
+    if not action.get("enabled") or action.get("defaultAction"):
+        session.request("PUT", path, dict(action, enabled=True, defaultAction=False))
 
 
 def _q(value):
@@ -483,6 +504,7 @@ def main(argv=None):
         check_providers(session)               # refuses before the first write
         flows = plan_flows(session, a.realm)   # so does this
         ensure_role(session, a.realm, a.service_client)
+        ensure_required_action(session, a.realm)
         apply_flows(session, a.realm, flows)
         if a.drop_legacy_scram_attributes:
             _, failed = drop_legacy_scram_attributes(session, a.realm)
