@@ -19,8 +19,10 @@ jar unless the row says otherwise):
 | Password policy that makes the verifier when a password is set; the name and its iteration count are the **shim jar's**, making the verifier is the webhook jar's | `scramSha256` | SCRAM verifier, The shim jar |
 | Authenticator making the verifier at password login, and removing legacy attribute verifiers that no longer match; the step's name is the **shim jar's**, what it does the webhook jar's | `irc-credential-sync` | SCRAM verifier, Legacy attribute verifiers, The shim jar |
 | Authenticator refusing the password grant of an account that is not fully set up, with the reasons; the step's name is the **shim jar's**, what it does the webhook jar's | `irc-account-state` | Account state, Password grant: why an account was refused, The shim jar |
+| ECDSA P-256 public key credential type | `irc-ecdsa-pubkey` | ECDSA keys |
+| Required action for adding an ECDSA key from the account page | `irc-ecdsa-enroll` | ECDSA keys |
 | Realm resource `irc`: `GET /realms/{realm}/irc/credentials/{username}` (role `irc-read-credentials`) | `irc`, role `irc-read-credentials` | Read endpoint |
-| Realm set-up tool (role, login flows) | `tools/irc_realm_setup.py` | Read endpoint, SCRAM verifier |
+| Realm set-up tool (role, login flows, required action) | `tools/irc_realm_setup.py` | Read endpoint, SCRAM verifier, ECDSA keys |
 | Tool loading `{MD5}` and `{SSHA}` hashes from an LDIF export | `tools/import_ldap_hashes.py` | Loading LDAP password hashes |
 
 ## Deployment order
@@ -33,7 +35,7 @@ The webhook jar changes how a realm behaves as soon as it is live, so do these i
    role `irc-read-credentials` and grants it to the service client given
    with `--service-client`; copies the flows the realm has bound for direct grant and browser logins
    to `irc direct grant` and `irc browser`, puts the IRC steps in them and binds the copies to the
-   realm.  The tool first checks that Keycloak has loaded
+   realm; and registers and enables the required action `irc-ecdsa-enroll`.  The tool first checks that Keycloak has loaded
    both jars and changes nothing if not; a run that stopped part-way can be run again.  On a realm
    whose login flows were customised, run it with `--show-flows` first (see "Read endpoint"): it
    refuses a flow whose other steps the IRC steps would change.
@@ -267,10 +269,10 @@ overridden):
   set;
 - an account that is not fully set up is still refused on the password grant, by Keycloak itself
   (`invalid_grant`, "Account is not fully set up"), without `irc_state` and `irc_reasons`;
-- the IRC endpoint answers 404, so IRC logins by SCRAM have nothing to read;
+- the IRC endpoint answers 404, so IRC logins by SCRAM or ECDSA key have nothing to read;
 - no SCRAM verifier is made.  A password set in that time has no verifier served until the user's
   next password login after the webhook jar is back;
-- the account page does not list the IRC credential type.
+- the account page does not list the IRC credential types.
 
 Put the webhook jar back, run `kc.sh build` and restart: everything works again, with no set-up
 to repeat.  If the webhook jar fails while it is loaded, by no longer linking against the Keycloak
@@ -520,7 +522,8 @@ the user's current password, when the user has a second factor (see "Second fact
 while the account is locked (see "Lockout" below).
 `locked` is always present: whether the realm's brute-force detection has the account locked.
 `secondFactors` is always present: the kinds of second factor the user has in Keycloak, `otp`
-(a one-time code) and `webauthn` (a security key), `[]` when there is none.  The response carries the StoredKey and ServerKey by design; the
+(a one-time code) and `webauthn` (a security key), `[]` when there is none.  `ecdsaPublicKey` (the user's ECDSA key as canonical PEM, see
+"ECDSA keys" below) is present only when the user has one.  The response carries the StoredKey and ServerKey by design; the
 endpoint never logs them.
 
 `state` and `reasons` (see "Account state") are what a password login would find at that moment.
@@ -533,7 +536,7 @@ but not stored.
 Password expiry (the password policy "Expire Password") is left to the password login.  Keycloak
 applies it only to a login that checked a password, and the endpoint checks none.  The password
 grant refuses an expired password with `update_password` and stores that action on the user;
-only from then on does the endpoint report it.  Until then a SCRAM login
+only from then on does the endpoint report it.  Until then a SCRAM or ECDSA login
 is not refused for an expired password.
 
 Create the roles (and give them to the IRC server's service account), and put the login steps in
@@ -764,6 +767,40 @@ realm's unmanaged attribute policy to let an admin edit them (`ENABLED` or `ADMI
 the admin API refuses is reported on standard error by name and counted; the run goes on, prints
 how many users failed, and the tool exits 1.
 
+## ECDSA keys
+
+A user can log in on IRC with an ECDSA P-256 key (SASL ECDSA-NIST256P-CHALLENGE).  The public
+key is a credential of type `irc-ecdsa-pubkey`, at most one per user: storing a key replaces the
+one there was.  It holds no secret; its `credentialData` is `{"publicKey": "<PEM>"}`, and the
+read endpoint returns the same PEM as `ecdsaPublicKey`.
+
+A key is accepted in any of three forms, with surrounding whitespace ignored: a PEM
+`PUBLIC KEY` block, the base64 of the DER SubjectPublicKeyInfo, or the base64 of the raw point
+(33-byte compressed, as `ecdsatool` prints it, or 65-byte uncompressed).  It is stored as one
+canonical PEM (`-----BEGIN PUBLIC KEY-----`, base64 in 64-character lines, trailing newline),
+the form OpenSSL's `PEM_read_bio_PUBKEY` reads.  Anything else is refused: a key on another
+curve, a point that is not on P-256, input longer than 1024 characters, and anything that is not
+a key.
+
+- **The user** adds a key from the account page, which lists "IRC login (ECDSA key)" with a
+  set-up action, the required action `irc-ecdsa-enroll` ("IRC: add an ECDSA key"): a form with
+  one field, `publicKey`.  A key that is not accepted shows the form again with
+  `irc-ecdsa-invalid-key`; the submitted text is not shown back.  As for any action started from
+  the account page, Keycloak first asks a user whose login is older than the action's maximum
+  authentication age (5 minutes by default) to log in again.  The user can remove the key there
+  too.
+- **An admin** can load a key through the admin API as a credential
+  (`{"type": "irc-ecdsa-pubkey", "credentialData": "{\"publicKey\": \"...\"}"}`, any accepted
+  form); a value that is not accepted is answered 400 and leaves the user's key as it was.
+
+Changing the password does not revoke the key: it stays valid across a password change until it
+is removed or replaced.
+
+The realm set-up tool registers `irc-ecdsa-enroll` and enables it (it is not a default action, so
+no user is asked for a key at login).  The account page lists the type only because
+`irc-credential-sync` (in the flows the tool binds) names it as an optional reference category;
+without that step in an enabled flow the entry is not shown.
+
 ## Upgrading, removing, rolling back
 
 After the set-up the realm depends on the shim jar for everything and on the webhook jar for the
@@ -785,7 +822,8 @@ Transaction already completed`); the webhook jar enlists everything before that.
 
 **Removing both jars.**  Undo the set-up first, while they are loaded: bind the realm's
 direct-grant and browser flows back to the flows they were copied from (the built-in ones are
-`direct grant` and `browser`) and remove `scramSha256` from the password policy.  Then remove the jars, run `kc.sh build` and restart.  The credentials of the
+`direct grant` and `browser`), remove `scramSha256` from the password policy, and disable the
+required action `irc-ecdsa-enroll`.  Then remove the jars, run `kc.sh build` and restart.  The credentials of the
 webhook jar's types stay in the database, unused.  Keep the shim jar for as long as a password is
 still stored as `x3-md5` or `ldap-ssha` ("Loading LDAP password hashes" shows how to count them):
 without it such a user cannot log in until their password is reset.
