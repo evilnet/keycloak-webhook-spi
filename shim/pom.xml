@@ -16,7 +16,7 @@
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
         <maven.compiler.source>17</maven.compiler.source>
         <maven.compiler.target>17</maven.compiler.target>
-        <keycloak.version>26.0.0</keycloak.version>
+        <keycloak.version>26.4.7</keycloak.version>
     </properties>
 
     <!-- Keycloak's provider interfaces only; nothing from keycloak-services. -->
@@ -46,6 +46,14 @@
             <artifactId>jboss-logging</artifactId>
             <version>3.5.3.Final</version>
             <scope>provided</scope>
+        </dependency>
+
+        <!-- Tests only: the flow context's method signatures name JAX-RS types -->
+        <dependency>
+            <groupId>jakarta.ws.rs</groupId>
+            <artifactId>jakarta.ws.rs-api</artifactId>
+            <version>3.1.0</version>
+            <scope>test</scope>
         </dependency>
 
         <dependency>

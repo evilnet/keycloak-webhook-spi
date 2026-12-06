@@ -1,7 +1,6 @@
 package io.github.evilnet.keycloak.shim.hash;
 
 import java.util.Base64;
-import org.keycloak.credential.CredentialModel;
 import org.keycloak.credential.hash.PasswordHashProvider;
 import org.keycloak.models.PasswordPolicy;
 import org.keycloak.models.credential.PasswordCredentialModel;

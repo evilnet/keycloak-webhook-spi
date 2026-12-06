@@ -3,6 +3,7 @@ package io.github.evilnet.keycloak.shim.policy;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
@@ -12,6 +13,8 @@ import org.junit.jupiter.api.Test;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
+import org.keycloak.policy.PasswordPolicyConfigException;
+import org.keycloak.policy.PasswordPolicyProvider;
 
 class ShimPasswordPolicyProviderTest {
 
@@ -98,13 +101,19 @@ class ShimPasswordPolicyProviderTest {
     }
 
     @Test
-    void thePolicyTakesNoConfiguration() {
+    void theConfigurationIsTheIterationCount() {
         ShimPasswordPolicyProvider policy = new ShimPasswordPolicyProvider(sessionWith(() -> null));
-        assertNull(policy.parseConfig(null));
-        assertNull(policy.parseConfig("anything"));
+        assertEquals(4096, policy.parseConfig(null));
+        assertEquals(4096, policy.parseConfig(" "));
+        assertEquals(4096, policy.parseConfig("4096"));
+        assertEquals(600000, policy.parseConfig(" 600000 "));
+        assertEquals(10_000_000, policy.parseConfig("10000000"));
+        for (String bad : new String[] {"4095", "10000001", "0", "-1", "many", "4096.5"}) {
+            assertThrows(PasswordPolicyConfigException.class, () -> policy.parseConfig(bad), bad);
+        }
         ShimPasswordPolicyProviderFactory factory = new ShimPasswordPolicyProviderFactory();
         assertEquals("scramSha256", factory.getId());
-        assertNull(factory.getConfigType());
-        assertNull(factory.getDefaultConfigValue());
+        assertEquals(PasswordPolicyProvider.INT_CONFIG_TYPE, factory.getConfigType());
+        assertEquals("4096", factory.getDefaultConfigValue());
     }
 }
