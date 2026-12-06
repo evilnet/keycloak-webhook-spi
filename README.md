@@ -21,44 +21,58 @@ jar unless the row says otherwise):
 | Authenticator refusing the password grant of an account that is not fully set up, with the reasons; the step's name is the **shim jar's**, what it does the webhook jar's | `irc-account-state` | Account state, Password grant: why an account was refused, The shim jar |
 | ECDSA P-256 public key credential type | `irc-ecdsa-pubkey` | ECDSA keys |
 | Required action for adding an ECDSA key from the account page | `irc-ecdsa-enroll` | ECDSA keys |
-| Realm resource `irc`: `GET /realms/{realm}/irc/credentials/{username}` (role `irc-read-credentials`) | `irc`, role `irc-read-credentials` | Read endpoint |
-| Realm set-up tool (role, login flows, required action) | `tools/irc_realm_setup.py` | Read endpoint, SCRAM verifier, ECDSA keys |
+| TLS client certificate credential type, one per certificate | `irc-certfp` | Certificates |
+| Event listener keeping the user attribute `x509_fingerprints` equal to the certificate credentials | `irc-certfp-mirror` | Certificates |
+| Realm resource `irc`: `GET /realms/{realm}/irc/credentials/{username}` (role `irc-read-credentials`), and `PUT`/`GET /realms/{realm}/irc/certfp/{username}` and `DELETE /realms/{realm}/irc/certfp/{username}/{sha512}` (role `irc-manage-certfp`) | `irc`, roles `irc-read-credentials`, `irc-manage-certfp` | Read endpoint, Certificates |
+| Realm set-up tool (roles, login flows, required action, User Profile declaration, listener) | `tools/irc_realm_setup.py` | Read endpoint, SCRAM verifier, ECDSA keys, Certificates |
 | Tool loading `{MD5}` and `{SSHA}` hashes from an LDIF export | `tools/import_ldap_hashes.py` | Loading LDAP password hashes |
 
 ## Deployment order
 
 The webhook jar changes how a realm behaves as soon as it is live, so do these in this order.
 
-1. **Install both jars and set the realm up.**  Copy both jars to `providers/`, run `kc.sh build` and
+1. **Before anything, look for existing values in the `x509_fingerprints` user attribute of the
+   realm.**  Once the webhook jar manages certificates, that attribute is derived from the users'
+   `irc-certfp` credentials.  A value with no credential behind it is overwritten at that user's
+   next certificate add or removal, and it is never in `certFingerprints`, so it stops working for
+   login as soon as the IRC servers check that list (step 5).  Such a value cannot be turned into
+   a credential: a credential also needs the certificate's SHA-512, which only the certificate
+   itself gives.  List the users who have one, and have each add the certificate again from IRC
+   once the IRC servers can do that (see "Certificates").
+2. **Install both jars and set the realm up.**  Copy both jars to `providers/`, run `kc.sh build` and
    restart Keycloak (see "Deploy").  Add `scramSha256` to the realm's password policy.  Then run
    `tools/irc_realm_setup.py` for the realm (see "Read endpoint" for the command).  It creates the
-   role `irc-read-credentials` and grants it to the service client given
+   roles `irc-read-credentials` and `irc-manage-certfp` and grants both to the service client given
    with `--service-client`; copies the flows the realm has bound for direct grant and browser logins
    to `irc direct grant` and `irc browser`, puts the IRC steps in them and binds the copies to the
-   realm; and registers and enables the required action `irc-ecdsa-enroll`.  The tool first checks that Keycloak has loaded
+   realm; registers and enables the required action `irc-ecdsa-enroll`; declares `x509_fingerprints`
+   in the User Profile; and adds the `irc-certfp-mirror` event listener to the realm's event
+   listeners.  **The listener must stay enabled.**  The tool first checks that Keycloak has loaded
    both jars and changes nothing if not; a run that stopped part-way can be run again.  On a realm
    whose login flows were customised, run it with `--show-flows` first (see "Read endpoint"): it
    refuses a flow whose other steps the IRC steps would change.
-2. **From the moment the webhook jar is live, before any IRC server changes:** it no longer writes the
+3. **From the moment the webhook jar is live, before any IRC server changes:** it no longer writes the
    old attribute-form SCRAM verifier (`scram_sha256_*`, `x3_scram_*`), and it removes a user's old
    ones when their password changes or when they no longer match at a password login (see "Legacy
    attribute verifiers").  An IRC server that still reads those attributes has no SCRAM verifier for
    such a user until it reads the endpoint instead; password logins keep working.  So switch the
-   IRC servers to the endpoint promptly after step 1.
+   IRC servers to the endpoint promptly after step 2.
    **This starts at the restart with this webhook jar, not at the set-up tool, in a realm whose password
    policy already has `scramSha256`** (a realm that used the earlier version does).
    There, do not install this version until the IRC servers can read the endpoint: every user who
    changes their password in between is left without SCRAM for as long as that takes.
-3. **For an LDAP-federated realm:** the LDAP provider's "Validate password policy" switch decides
+4. **For an LDAP-federated realm:** the LDAP provider's "Validate password policy" switch decides
    whether a password change made through Keycloak refreshes the verifier at once (on) or only at
    the user's next password login (off, Keycloak's default).  See "SCRAM verifier".
-4. **The IRC servers:** read credentials and account state from the endpoint.  This is work on
-   the IRC server and is not part of these jars.
-5. **Only after every IRC server has stopped reading the old attributes:** run
+5. **The IRC servers:** read credentials and account state from the endpoint; for certificate logins
+   check `certFingerprints` in the endpoint's reply (a server that only searches the attribute does
+   not get the protection against a stale value); and refuse a certificate lookup that finds two
+   users.  This is work on the IRC server and is not part of these jars.
+6. **Only after every IRC server has stopped reading the old attributes:** run
    `tools/irc_realm_setup.py ... --drop-legacy-scram-attributes`.  It removes them from every user
    and prints how many users it changed.  It needs the realm's unmanaged-attribute policy to be
    `ENABLED` or `ADMIN_EDIT` (see "Legacy attribute verifiers").
-6. **Retiring the LDAP directory.**  Before the maintenance window, while the directory is still
+7. **Retiring the LDAP directory.**  Before the maintenance window, while the directory is still
    connected: take the census of hash schemes in the directory (the `ldapsearch` command under
    "Loading LDAP password hashes"), run the LDAP provider's "Sync all users" so that every
    directory user exists in Keycloak, and run `tools/import_ldap_hashes.py` as a dry run on an
@@ -269,10 +283,13 @@ overridden):
   set;
 - an account that is not fully set up is still refused on the password grant, by Keycloak itself
   (`invalid_grant`, "Account is not fully set up"), without `irc_state` and `irc_reasons`;
-- the IRC endpoint answers 404, so IRC logins by SCRAM or ECDSA key have nothing to read;
+- the IRC endpoints answer 404, so IRC logins by SCRAM, ECDSA key or certificate have nothing to
+  read;
 - no SCRAM verifier is made.  A password set in that time has no verifier served until the user's
   next password login after the webhook jar is back;
-- the account page does not list the IRC credential types.
+- the account page does not list the IRC credential types, and the realm's `irc-certfp-mirror`
+  listener is logged as missing at each event.  Do not remove certificate credentials through the
+  admin API in that time: nothing corrects `x509_fingerprints` (not tried).
 
 Put the webhook jar back, run `kc.sh build` and restart: everything works again, with no set-up
 to repeat.  If the webhook jar fails while it is loaded, by no longer linking against the Keycloak
@@ -353,7 +370,7 @@ tool refuses `--apply` unless one of `--links` and `--match-by-username` is give
    can be fixed now, and run it again until the counts are what you expect.  It refuses a file
    that has an entry twice, and two entries that are linked to one user.
 
-**In the window ("Deployment order", step 6):** back up Keycloak's database, block password
+**In the window ("Deployment order", step 7):** back up Keycloak's database, block password
 changes (IRC services and Keycloak), take the final LDIF export, run `--record-links` once more
 if users were added since, unlink the users from the LDAP
 provider (Keycloak's "Unlink users": the accounts and their ids stay, their LDAP passwords go) and
@@ -514,7 +531,8 @@ which is no IRC account.  The response is sent with `Cache-Control: no-store`.
 
 ```json
 {"id": "<uuid>", "username": "alice", "state": "ok", "reasons": [], "locked": false, "secondFactors": [],
- "scram": {"salt": "<b64>", "iterations": 4096, "storedKey": "<b64>", "serverKey": "<b64>"}}
+ "scram": {"salt": "<b64>", "iterations": 4096, "storedKey": "<b64>", "serverKey": "<b64>"},
+ "certFingerprints": ["<64 uppercase hex>"]}
 ```
 
 `scram` is left out when the user has no SCRAM verifier, when the verifier no longer matches
@@ -523,7 +541,9 @@ while the account is locked (see "Lockout" below).
 `locked` is always present: whether the realm's brute-force detection has the account locked.
 `secondFactors` is always present: the kinds of second factor the user has in Keycloak, `otp`
 (a one-time code) and `webauthn` (a security key), `[]` when there is none.  `ecdsaPublicKey` (the user's ECDSA key as canonical PEM, see
-"ECDSA keys" below) is present only when the user has one.  The response carries the StoredKey and ServerKey by design; the
+"ECDSA keys" below) is present only when the user has one.  `certFingerprints` is always
+present: the SHA-256 of each of the user's certificates (see "Certificates" below), `[]` when
+there are none.  The response carries the StoredKey and ServerKey by design; the
 endpoint never logs them.
 
 `state` and `reasons` (see "Account state") are what a password login would find at that moment.
@@ -536,7 +556,7 @@ but not stored.
 Password expiry (the password policy "Expire Password") is left to the password login.  Keycloak
 applies it only to a login that checked a password, and the endpoint checks none.  The password
 grant refuses an expired password with `update_password` and stores that action on the user;
-only from then on does the endpoint report it.  Until then a SCRAM or ECDSA login
+only from then on does the endpoint report it.  Until then a SCRAM, ECDSA or certificate login
 is not refused for an expired password.
 
 Create the roles (and give them to the IRC server's service account), and put the login steps in
@@ -804,6 +824,99 @@ no user is asked for a key at login).  The account page lists the type only beca
 `irc-credential-sync` (in the flows the tool binds) names it as an optional reference category;
 without that step in an enabled flow the entry is not shown.
 
+## Certificates
+
+A user can log in on IRC with a TLS client certificate (SASL EXTERNAL).  Each certificate is a
+credential of type `irc-certfp`, one per certificate, named by two digests of its DER in
+uppercase hex without separators: the SHA-512, its name in IRCv3 `draft/client-cert`, and the
+SHA-256, by which the ircd and X3 look a certificate up.  It holds no secret: `credentialData` is
+`{"sha256": "<64 hex>", "sha512": "<128 hex>"}` and `userLabel` is the name the user gave the
+certificate (1 to 64 bytes of UTF-8, no control characters).  Nobody types a fingerprint: only the
+IRC server, which saw the user connect with the certificate, adds one.
+
+The IRC server manages them with a bearer token whose realm roles include `irc-manage-certfp`
+(no token is 401, a token without the role is 403, checked before the user is looked up; an
+unknown user or a client's service account is 404 `{"error": "user_not_found"}`; replies are sent
+with `Cache-Control: no-store`):
+
+- `PUT /realms/{realm}/irc/certfp/{username}` with `{"sha256": "...", "sha512": "...", "name": "..."}`:
+  201 added; 200 already present (both digests match one of the user's certificates; its name is
+  kept, a repeated add never renames); 409 `{"error": "taken"}` when another user of the realm
+  holds the SHA-256; 409 `{"error": "name_in_use"}` when the user has another certificate of that
+  name (compared trimmed and without regard to letter case, as Keycloak compares credential
+  names); 400 `{"error": "bad_fingerprint"}` for a digest that is not uppercase hex of
+  its length, or when exactly one of the two digests matches a certificate the user already has;
+  400 `{"error": "bad_name"}`.  A success carries the entry, as in the list below.  Two errors
+  share 409 and two share 400, so an IRC server tells them apart by `error`, not by status.
+- `DELETE /realms/{realm}/irc/certfp/{username}/{sha512}`: 204, or 404 `{"error": "not_found"}`
+  (also for a value that is not a well-formed SHA-512).
+- `GET /realms/{realm}/irc/certfp/{username}`:
+  `{"certificates": [{"sha512": "...", "sha256": "...", "name": "...", "createdDate": <ms>}]}`, oldest first.
+
+A reply carries a certificate's `name` only when it passes the name rule above; otherwise it carries
+the fixed placeholder `(invalid name)`.  Keycloak's own label routes (the account REST API's
+`PUT .../account/credentials/{id}/label` and the admin API's `userLabel` route) store any name, and an
+IRC server may put the name on a line.
+
+The role `irc-manage-certfp` lets its holder attach a certificate to any account, which amounts to
+logging in as any user by certificate, so it belongs only to the IRC servers' service account.
+A certificate stays valid across a password change: changing the password does not revoke it.
+
+An admin can also load one through the admin API as a credential
+(`{"type": "irc-certfp", "userLabel": "<name>", "credentialData": "{\"sha256\": ..., \"sha512\": ...}"}`);
+it goes through the same checks (400 for a malformed pair or name, 409 for a certificate another
+user holds, nothing changed for one the user already has).
+
+The user sees the certificates on the account page ("IRC login (certificate)") and can remove
+them there; there is no set-up action, so the entry is shown only to a user who has one.  Adding
+one from the account page (a required action reading the certificate the browser presented and
+calling the same code) is a possible later addition.
+
+**The attribute `x509_fingerprints` is an index derived from the credentials.**  After every add
+and removal it is rewritten to exactly the SHA-256 values of the user's `irc-certfp` credentials
+(one value each, 64 uppercase hex); the ircd's login lookup searches it.  The rewrite is part of
+the same transaction as the change: if it fails, the change is undone too.  It is written through
+Keycloak's own user storage, so it also works for a user linked to a READ_ONLY LDAP provider.
+
+- Removal through the IRC endpoint rewrites it directly.  Removal on the account page (the
+  account REST API and the account console's `delete_credential` action) and through the admin
+  API (`DELETE /admin/realms/{realm}/users/{id}/credentials/{credentialId}`) does not reach this
+  code, so the event listener **`irc-certfp-mirror`** rewrites it, in the same transaction, when
+  those removals send their event.  It reconciles on any credential removal of the user.  If the
+  rewrite fails it marks the transaction for rollback, so the removal is undone; the page may still
+  report success.  The set-up tool adds the listener to the realm's event listeners, keeping the
+  others, and **it must stay enabled**: without it those removals leave the removed certificate's
+  SHA-256 in the attribute.
+- A stale value lasts until a certificate is actually added or removed for that user (or, with the
+  listener enabled, any credential of theirs is removed); a repeated or refused add does not rewrite
+  the attribute.
+- **An IRC server must check `certFingerprints` in the read endpoint**, which is computed from the
+  credentials, never from the attribute: accept a certificate login only when the presented SHA-256
+  is in that list.  For a server that does, a value that is ever stale in the attribute fails
+  closed; a server that only searches the attribute does not get that protection.
+- **Values already in the attribute are overwritten**, including values with no credential behind
+  them: the attribute is derived, never typed.  Before deploying, check for existing
+  `x509_fingerprints` values (for example certificates set by hand) and enrol them as credentials,
+  or they disappear at that user's next credential change.
+- **Nobody can edit it, admins included**: the user sees it, the account REST API refuses a change
+  with `error-user-attribute-read-only`, and so does the admin API (400), while an admin-API user
+  update that leaves it out (for example `"attributes": {}`) keeps it.  An admin adds or removes the
+  credential instead.
+- A certificate is `taken` when another user's attribute holds its SHA-256, so a value with no
+  credential behind it on another user blocks the real owner with 409 until it is cleared.
+- There is no unique constraint behind that check: two adds of the same certificate at the same
+  moment (by two users, or twice by one) can both succeed, so an IRC server must refuse a lookup
+  that finds two users.  A certificate one user holds twice is listed once (under its oldest
+  credential's name), and a removal through the IRC endpoint removes every copy.
+
+The set-up tool creates `irc-manage-certfp` beside `irc-read-credentials` (and grants both to
+`--service-client`), declares `x509_fingerprints` in the realm's User Profile (multivalued, view
+for `user` and `admin`, edit for nobody; a declaration an earlier version made with edit for
+`admin` is corrected, and the rest of the profile is left as it is), and adds
+the `irc-certfp-mirror` listener.  The declaration is what lets the admin user representation show
+the attribute in a realm whose unmanaged-attribute policy is off; the admin search by
+`x509_fingerprints:<sha256>` finds the user either way.
+
 ## Upgrading, removing, rolling back
 
 After the set-up the realm depends on the shim jar for everything and on the webhook jar for the
@@ -825,8 +938,9 @@ Transaction already completed`); the webhook jar enlists everything before that.
 
 **Removing both jars.**  Undo the set-up first, while they are loaded: bind the realm's
 direct-grant and browser flows back to the flows they were copied from (the built-in ones are
-`direct grant` and `browser`), remove `scramSha256` from the password policy, and disable the
-required action `irc-ecdsa-enroll`.  Then remove the jars, run `kc.sh build` and restart.  The credentials of the
+`direct grant` and `browser`), remove `scramSha256` from the password policy, remove
+`irc-certfp-mirror` from the realm's event listeners, and disable the required action
+`irc-ecdsa-enroll`.  Then remove the jars, run `kc.sh build` and restart.  The credentials of the
 webhook jar's types stay in the database, unused.  Keep the shim jar for as long as a password is
 still stored as `x3-md5` or `ldap-ssha` ("Loading LDAP password hashes" shows how to count them):
 without it such a user cannot log in until their password is reset.
@@ -844,9 +958,11 @@ was split in two:
    grant` and `browser` (Authentication, or `PUT /admin/realms/<realm>` with `directGrantFlow`
    and `browserFlow`).  Logins work from here on, except for passwords still stored as `x3-md5`
    or `ldap-ssha`.
+3. Remove `irc-certfp-mirror` from the event listeners, which only stops the log errors.
+
 In that rehearsal the jar was put back after these steps: `irc_realm_setup.py` ran again,
-`scramSha256` went back into the policy, and the stored verifiers and legacy password hashes
-were all still there and worked.
+`scramSha256` went back into the policy, and the stored certificates, verifiers and legacy
+password hashes were all still there and worked.
 
 **Going back to the earlier webhook jar.**  The earlier version (attribute verifiers) does not
 read the credentials this one writes, and this one removes the attribute verifiers as passwords
