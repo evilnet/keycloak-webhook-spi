@@ -28,7 +28,8 @@ A user still linked to a user-storage provider is not loaded (outcome `linked`) 
 is given.  Loading a linked user freezes their password: Keycloak asks the directory only for a user
 with no local password, so from then on a password changed in the directory is refused and the old one
 still logs in; a password reset through Keycloak answers 204, yet the new password is refused and the
-old one still logs in; and a later run reports `already-has-password`, so it cannot refresh the hash.
+old one still logs in; a later run reports `already-has-password`, so it cannot refresh the hash; and
+the user's SCRAM verifier is not served until their next password login.
 
 Before it loads anything, --apply checks that Keycloak has the hash providers the entries need.  Only
 the credential is written to a user.  A plain http:// URL is refused unless it points at this machine
