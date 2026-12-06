@@ -1,11 +1,10 @@
 package io.github.evilnet.keycloak.webhook;
 
+import io.github.evilnet.keycloak.shim.policy.ScramPolicyHook;
 import org.jboss.logging.Logger;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
-import org.keycloak.policy.PasswordPolicyProvider;
-import org.keycloak.policy.PolicyError;
 
 import javax.crypto.Mac;
 import javax.crypto.SecretKeyFactory;
@@ -19,9 +18,15 @@ import java.security.spec.InvalidKeySpecException;
 import java.util.Base64;
 
 /**
- * Password policy provider that generates SCRAM-SHA-256 credentials.
+ * Generates SCRAM-SHA-256 credentials when a password is set under the
+ * {@code scramSha256} password policy.
  *
- * <p>This provider hooks into the password validation flow to generate
+ * <p>The policy itself (the name a realm's password policy carries) is the
+ * shim jar's; it hands each password set to this class, its
+ * {@link ScramPolicyHook}.  So a realm stays loadable while this jar is out,
+ * and passwords set meanwhile get no SCRAM credentials.</p>
+ *
+ * <p>This hooks into the password validation flow to generate
  * SCRAM credentials when passwords are set through Keycloak's UI/API.
  * Unlike CredentialProvider, password policies only run during interactive
  * password changes, NOT during Admin API credential imports with pre-hashed
@@ -41,7 +46,7 @@ import java.util.Base64;
  * iterations, 16-byte salt) are in lockstep with
  * {@code nefarious/ircd/kc/kc_cred_derive.c} — change one, change both.</p>
  */
-public class ScramPasswordPolicyProvider implements PasswordPolicyProvider {
+public class ScramPasswordPolicyProvider implements ScramPolicyHook {
 
     private static final Logger LOG = Logger.getLogger(ScramPasswordPolicyProvider.class);
 
@@ -65,12 +70,9 @@ public class ScramPasswordPolicyProvider implements PasswordPolicyProvider {
     }
 
     @Override
-    public PolicyError validate(RealmModel realm, UserModel user, String password) {
-        // Always return null (no error) - we're not validating, just generating SCRAM
-        // Generate SCRAM credentials as a side effect of "validation"
-
-        if (password == null || password.isEmpty()) {
-            return null;
+    public void passwordSet(RealmModel realm, UserModel user, String password) {
+        if (user == null || password == null || password.isEmpty()) {
+            return;
         }
 
         try {
@@ -81,21 +83,6 @@ public class ScramPasswordPolicyProvider implements PasswordPolicyProvider {
             LOG.warnf("Failed to generate SCRAM credentials for user %s: %s",
                 user.getUsername(), e.getMessage());
         }
-
-        return null;  // No policy error - password is valid
-    }
-
-    @Override
-    public PolicyError validate(String user, String password) {
-        // This overload is called when we don't have a UserModel
-        // Can't store attributes without the user, so just pass
-        return null;
-    }
-
-    @Override
-    public Object parseConfig(String value) {
-        // No configuration needed
-        return null;
     }
 
     @Override

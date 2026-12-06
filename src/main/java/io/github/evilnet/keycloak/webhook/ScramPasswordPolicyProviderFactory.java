@@ -1,19 +1,17 @@
 package io.github.evilnet.keycloak.webhook;
 
+import io.github.evilnet.keycloak.shim.policy.ScramPolicyHook;
+import io.github.evilnet.keycloak.shim.policy.ScramPolicyHookFactory;
 import org.jboss.logging.Logger;
 import org.keycloak.Config;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
-import org.keycloak.policy.PasswordPolicyProvider;
-import org.keycloak.policy.PasswordPolicyProviderFactory;
 
 /**
- * Factory for ScramPasswordPolicyProvider.
+ * Registers {@link ScramPasswordPolicyProvider} as the shim jar's {@link ScramPolicyHook}.
  *
- * <p>This factory creates password policy providers that generate SCRAM-SHA-256
- * credentials when passwords are set through Keycloak's interactive flows.</p>
- *
- * <p>To enable this policy, add "scramSha256" to the realm's password policy:</p>
+ * <p>The {@code scramSha256} password policy is the shim jar's.  To enable it, add
+ * "scramSha256" to the realm's password policy:</p>
  * <pre>
  *   Realm Settings -> Authentication -> Password Policy -> Add Policy -> scramSha256
  * </pre>
@@ -24,15 +22,13 @@ import org.keycloak.policy.PasswordPolicyProviderFactory;
  *   { "passwordPolicy": "scramSha256 and length(8) and ..." }
  * </pre>
  */
-public class ScramPasswordPolicyProviderFactory implements PasswordPolicyProviderFactory {
+public class ScramPasswordPolicyProviderFactory implements ScramPolicyHookFactory {
 
     private static final Logger LOG = Logger.getLogger(ScramPasswordPolicyProviderFactory.class);
 
-    public static final String PROVIDER_ID = "scramSha256";
-    public static final String DISPLAY_NAME = "SCRAM-SHA-256";
 
     @Override
-    public PasswordPolicyProvider create(KeycloakSession session) {
+    public ScramPolicyHook create(KeycloakSession session) {
         return new ScramPasswordPolicyProvider(session);
     }
 
@@ -53,28 +49,6 @@ public class ScramPasswordPolicyProviderFactory implements PasswordPolicyProvide
 
     @Override
     public String getId() {
-        return PROVIDER_ID;
-    }
-
-    @Override
-    public String getDisplayName() {
-        return DISPLAY_NAME;
-    }
-
-    @Override
-    public String getConfigType() {
-        // No configuration needed - return null for policies without config
-        return null;
-    }
-
-    @Override
-    public String getDefaultConfigValue() {
-        return null;
-    }
-
-    @Override
-    public boolean isMultiplSupported() {
-        // Only one instance needed
-        return false;
+        return ScramPolicyHook.MODULE;
     }
 }
