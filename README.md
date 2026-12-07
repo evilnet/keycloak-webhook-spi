@@ -203,46 +203,68 @@ when every character typed is in ISO-8859-1 (a character outside it would otherw
 stand in for `?`).  That attempt covers a password typed in a UTF-8 client: Keycloak
 decodes the grant's form as UTF-8, so a client that sends the password as raw Latin-1
 bytes is refused, and it is the IRC server's job to transcode such a password to UTF-8
-before the grant.  The providers never produce
-hashes: after the first successful login Keycloak re-hashes the password to the
-realm's hashing policy, and the legacy hash is gone.
+before the grant.  So for such a password two spellings match one hash (the character typed in
+a UTF-8 client, and the two characters its Latin-1 bytes look like when read as UTF-8).
+The providers never produce hashes: after the first successful login Keycloak re-hashes the
+password to the realm's hashing policy, and the legacy hash is gone.  For the same reason neither
+may be named as the realm's hash algorithm (`hashAlgorithm(x3-md5)` in the password policy): no
+password could be set.
 
 ### Loading LDAP password hashes
 
 `tools/import_ldap_hashes.py` (standard library only, Python 3.9+) reads an LDIF export of
-the directory and loads each user's `{MD5}` or `{SSHA}` hash into the Keycloak user of the
-same name through the admin API, in the form above.  Export the users with `ldapsearch -LLL`
-(its `userPassword::` base64 lines and plain `userPassword:` lines are both read), then:
+the directory and loads each user's `{MD5}` or `{SSHA}` hash into the Keycloak user that was
+linked to that directory entry, through the admin API, in the form above.  Export the users with
+`ldapsearch -LLL` (its `userPassword::` base64 lines and plain `userPassword:` lines are both
+read).  It works in two steps, one before the users are unlinked and one after:
 
 ```bash
 export KC_ADMIN_PASS=...
+# 1. while the users are still linked: record which Keycloak user each entry is linked to
 tools/import_ldap_hashes.py --ldif users.ldif --url https://kc.example --realm myrealm \
-    --admin-user admin --admin-pass-env KC_ADMIN_PASS            # dry run: changes nothing
-tools/import_ldap_hashes.py ... --apply                          # loads the hashes
+    --admin-user admin --admin-pass-env KC_ADMIN_PASS --record-links links.json
+# 2. after "Unlink users": a dry run, then the load, both by that record
+tools/import_ldap_hashes.py ... --links links.json             # dry run: changes nothing
+tools/import_ldap_hashes.py ... --links links.json --apply     # loads the hashes
 ```
 
-**Run it without `--apply` first**: it then only reports what it would do.  The users must
-already exist in Keycloak (the lookup is by exact user name; `--uid-attr` names another LDIF
-attribute than `uid`).
+**Why two steps.**  A user name cannot tell a former LDAP user from another account of that name.
+If the directory has `uid=foo` and Keycloak has a `foo` that never came from the directory (the
+sync skips such an entry), matching by name would load the directory's password onto that other
+account.  While a user is linked, Keycloak keeps the entry's DN on it (`LDAP_ENTRY_DN`); "Unlink
+users" removes that attribute but keeps the user's id (tried on Keycloak 26.4.7 and 26.8.2).  So
+the link is recorded before the unlink, and the load afterwards goes by user id.  An entry that
+was not recorded is `not-recorded` and is never loaded.  `links.json` holds DNs, user ids and user
+names, no hashes.
+
+`--match-by-username` matches by name instead, for a realm where no such clash can exist.  The
+tool refuses `--apply` unless one of `--links` and `--match-by-username` is given.
 
 **Before the maintenance window, while the directory is still connected:**
 
 1. Run the LDAP provider's "Sync all users".  A directory entry Keycloak never imported has no
-   Keycloak user: the tool reports it `no-such-user`, and once the provider is removed it can no
-   longer be imported.
+   Keycloak user, and once the provider is removed it can no longer be imported.
 2. Take the scheme census (the `ldapsearch` command below).
-3. Take an export and run the tool as a dry run.  The users are still linked, so every entry that
-   will load is reported `linked` at this point.  `no-such-user`, `no-password` and
-   `unsupported:<scheme>` are already final (the tool decides them before it looks at the link):
-   fix what can be fixed now.
+3. Take an export and run the tool with `--record-links`.  It only reads.  Each entry is
+   `recorded`, `no-such-user`, or `not-linked-to-this-entry` (a user of that name exists but is not
+   linked to this entry: another account, or the same uid elsewhere in the directory).  Fix what
+   can be fixed now, and run it again until the counts are what you expect.  It refuses a file
+   that has an entry twice, and two entries that are linked to one user.
 
 **In the window:** back up Keycloak's database, block password
-changes (IRC services and Keycloak), take the final LDIF export, unlink the users from the LDAP
+changes (IRC services and Keycloak), take the final LDIF export, run `--record-links` once more
+if users were added since, unlink the users from the LDAP
 provider (Keycloak's "Unlink users": the accounts and their ids stay, their LDAP passwords go) and
-remove the provider, then run the tool as a dry run (the entries now show as `would-load`) and
-with `--apply`.  Until the load finishes, password logins fail.  After it, the original passwords
-log in.  Loading a hash makes no SCRAM verifier: the `scramSha256` policy makes one only when a
-password is set through Keycloak.
+remove the provider, then run the tool with `--links` as a dry run (the entries now show as
+`would-load`) and with `--apply`.  Until the load finishes, password logins fail.  After it, the
+original passwords log in.  Loading a hash makes no SCRAM verifier, and neither does the login
+that re-hashes it: the `scramSha256` policy makes one only when a password is set through
+Keycloak.
+
+Before it loads anything, `--apply` checks that Keycloak has the hash providers the entries need
+(`x3-md5`, `ldap-ssha`) and stops if not: without the shim jar the load would succeed, the users
+could not log in, and a second run would skip them as `already-has-password`.  Only the credential
+is written to a user, nothing else of the account.
 
 **The way back is the database backup:** restoring it brings the provider and the users' links
 back.  Nothing else has been tried.
@@ -270,23 +292,30 @@ It prints one line per outcome with its count, never a hash:
 
 | Outcome | Meaning |
 |---|---|
+| `recorded` | `--record-links`: the entry's Keycloak user was written to the links file |
+| `not-linked-to-this-entry` | `--record-links`: a user of that name exists but is not linked to this directory entry |
+| `not-recorded` | `--links`: the entry is not in the links file; never loaded |
 | `loaded` (`would-load` without `--apply`) | the hash was loaded |
 | `linked` | the user is still linked to a user-storage provider (LDAP); not loaded unless `--allow-linked` |
 | `already-has-password` | the user has a password credential; left alone, so a second run loads nothing |
 | `no-such-user` | no Keycloak user of that name |
 | `no-password` | the entry has no `userPassword` |
-| `unsupported:<scheme>` | another scheme (`{CRYPT}`, ...), no scheme prefix, a `{MD5}`/`{SSHA}` value that is not a valid hash (`unsupported:{MD5}(malformed)`), or several values (`unsupported:(several values)`); not loaded |
+| `unsupported:<scheme>` | another scheme (`{CRYPT}`, ...), no scheme prefix, a `{MD5}`/`{SSHA}` value that is not a valid hash (`unsupported:{MD5}(malformed)`; X3's older `$SEED` hashes show up this way and need a password reset), several values (`unsupported:(several values)`), or a base64 value that does not decode (`unsupported:(undecodable)`); not loaded |
 | `failed` | the admin API refused that user; the reason is printed on standard error by user name, and the run goes on |
 
 Exit status: 0 when no user failed, 1 when at least one did, 2 on a usage error or when
 the admin login or the connection fails (a connection lost part-way first prints the counts of
 what was done until then).  The admin password comes from the environment
-variable named by `--admin-pass-env`, never the command line.  The tool logs in again during a
+variable named by `--admin-pass-env`, never the command line.  The tool refuses a plain `http://`
+URL unless it points at this machine (`localhost`, a loopback address), because the admin password
+and token would cross the network in clear; `--allow-http` overrides that.  It never follows a
+redirect.  The tool logs in again during a
 long run (before the admin token expires, or when a request answers 401), so a large file is
 not cut off by the master realm's token lifespan (60 s by default).
 
 To see which schemes the directory holds before exporting (this prints scheme names and
-counts only, no hashes; `{CRYPT}` and other schemes the tool reports as unsupported show up
+counts only, no hashes; it reads every `userPassword` from the directory, so use `ldaps://` or add
+`-ZZ` for StartTLS unless you run it on the directory host itself; `{CRYPT}` and other schemes the tool reports as unsupported show up
 here):
 
 ```bash

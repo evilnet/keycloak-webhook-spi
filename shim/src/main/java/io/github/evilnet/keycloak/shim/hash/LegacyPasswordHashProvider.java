@@ -7,9 +7,10 @@ import org.keycloak.models.PasswordPolicy;
 import org.keycloak.models.credential.PasswordCredentialModel;
 
 /**
- * Verify-only hash provider for a legacy algorithm.  It never produces hashes:
- * {@link #policyCheck} is always false, so Keycloak re-hashes the password to the
- * realm's policy after the first successful login.
+ * Verify-only hash provider for a legacy algorithm.  It never produces hashes.
+ * After the first successful login Keycloak re-hashes the password to the realm's
+ * policy: the realm's own hash provider finds that the stored credential is not in
+ * its algorithm.
  *
  * <p>Stored form: {@code secretData.value} is the base64 digest, {@code salt} the
  * base64 salt (empty for X3 MD5).</p>
