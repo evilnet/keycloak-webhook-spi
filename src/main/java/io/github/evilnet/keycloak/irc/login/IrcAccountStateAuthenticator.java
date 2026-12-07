@@ -2,9 +2,11 @@ package io.github.evilnet.keycloak.irc.login;
 
 import io.github.evilnet.keycloak.shim.login.LoginStepHook;
 import io.github.evilnet.keycloak.irc.state.AccountState;
+import io.github.evilnet.keycloak.irc.state.SecondFactors;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import org.keycloak.OAuthErrorException;
 import org.keycloak.authentication.AuthenticationFlowContext;
@@ -35,6 +37,8 @@ public class IrcAccountStateAuthenticator implements LoginStepHook {
 
     /** Keycloak's own {@code error_description} for an account with pending required actions. */
     static final String NOT_FULLY_SET_UP = "Account is not fully set up";
+    static final String SECOND_FACTOR_REQUIRED = "Second factor required";
+    static final String SECOND_FACTOR = "second_factor";
 
     @Override
     public void authenticate(AuthenticationFlowContext context) {
@@ -44,7 +48,15 @@ public class IrcAccountStateAuthenticator implements LoginStepHook {
                 context.getHttpRequest(), context.getEvent(), realm, user);
         AccountState state = AccountState.forUser(realm, user, context.getAuthenticationSession().getRequiredActions());
         if (!"incomplete".equals(state.state())) {
-            context.success();
+            // The account is in order.  A password login still must not pass a second factor by.
+            List<String> due = SecondFactors.due(context, user);
+            if (due.isEmpty()) {
+                context.success();
+                return;
+            }
+            context.getEvent().user(user).detail(Details.REASON, SECOND_FACTOR_REQUIRED).error(Errors.NOT_ALLOWED);
+            context.forceChallenge(Response.status(Response.Status.BAD_REQUEST)
+                    .entity(secondFactorBody(due)).type(MediaType.APPLICATION_JSON_TYPE).build());
             return;
         }
         context.getEvent().user(user).detail(Details.REASON, NOT_FULLY_SET_UP).error(Errors.RESOLVE_REQUIRED_ACTIONS);
@@ -53,6 +65,17 @@ public class IrcAccountStateAuthenticator implements LoginStepHook {
     }
 
     /** The refusal's JSON body: Keycloak's two fields first, then the IRC state and reasons. */
+    /** The refusal of a password login that left a second factor unchecked; `due` names the factors. */
+    static Map<String, Object> secondFactorBody(List<String> due) {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("error", OAuthErrorException.INVALID_GRANT);
+        body.put("error_description", SECOND_FACTOR_REQUIRED);
+        body.put("irc_state", SECOND_FACTOR);
+        body.put("irc_reasons", List.of(SECOND_FACTOR));
+        body.put("irc_second_factors", due);
+        return body;
+    }
+
     static Map<String, Object> body(AccountState state) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("error", OAuthErrorException.INVALID_GRANT);

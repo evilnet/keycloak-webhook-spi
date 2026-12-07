@@ -4,6 +4,7 @@ import io.github.evilnet.keycloak.irc.scram.IrcScramCredentialProvider;
 import io.github.evilnet.keycloak.irc.scram.ScramVerifier;
 import io.github.evilnet.keycloak.irc.state.AccountState;
 import io.github.evilnet.keycloak.irc.state.LoginTriggers;
+import io.github.evilnet.keycloak.irc.state.SecondFactors;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
@@ -12,6 +13,7 @@ import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
 import java.util.Base64;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import org.keycloak.models.KeycloakSession;
@@ -55,8 +57,13 @@ public class IrcCredentialsResource {
         body.put("username", user.getUsername());
         body.put("state", state.state());
         body.put("reasons", state.reasons());
-        Optional<ScramVerifier> scram = new IrcScramCredentialProvider(session).current(user);
-        scram.ifPresent(v -> body.put("scram", scramBody(v)));
+        // SCRAM proves the password only: no verifier for a user who has a second factor.
+        List<String> secondFactors = SecondFactors.of(user);
+        body.put("secondFactors", secondFactors);
+        if (secondFactors.isEmpty()) {
+            Optional<ScramVerifier> scram = new IrcScramCredentialProvider(session).current(user);
+            scram.ifPresent(v -> body.put("scram", scramBody(v)));
+        }
         return RoleGate.reply(Response.Status.OK, body);
     }
 
