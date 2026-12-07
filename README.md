@@ -34,7 +34,9 @@ The webhook jar changes how a realm behaves as soon as it is live, so do these i
    with `--service-client`; copies the flows the realm has bound for direct grant and browser logins
    to `irc direct grant` and `irc browser`, puts the IRC steps in them and binds the copies to the
    realm.  The tool first checks that Keycloak has loaded
-   both jars and changes nothing if not; a run that stopped part-way can be run again.
+   both jars and changes nothing if not; a run that stopped part-way can be run again.  On a realm
+   whose login flows were customised, run it with `--show-flows` first (see "Read endpoint"): it
+   refuses a flow whose other steps the IRC steps would change.
 2. **From the moment the webhook jar is live, before any IRC server changes:** it no longer writes the
    old attribute-form SCRAM verifier (`scram_sha256_*`, `x3_scram_*`), and it removes a user's old
    ones when their password changes or when they no longer match at a password login (see "Legacy
@@ -547,6 +549,34 @@ again: a flow named `irc direct grant` or `irc browser` that the realm does not 
 over when its steps are those of the bound flow, with or without IRC steps, and is then finished
 and bound.  A flow of either name with other steps is not the tool's: it exits 1 and says so;
 remove or rename that flow and run the tool again.
+
+**A realm with customised login flows.**  Look before changing anything:
+
+```bash
+tools/irc_realm_setup.py --url https://kc.example --realm myrealm \
+    --admin-user admin --admin-pass-env KC_ADMIN_PASS --show-flows
+```
+
+This only reads, and needs neither jar installed.  It prints the flows the realm binds for browser
+and direct-grant logins, and the flow of every client that overrides one, each as a tree of its
+steps with their requirements (a step's configuration is never printed, only that it has one), and
+says for each whether the IRC steps can be placed in it:
+
+```
+browserFlow: "passwordless browser" (custom)
+  ALTERNATIVE  auth-cookie
+  ALTERNATIVE  sub-flow "login"
+    ALTERNATIVE  auth-username-password-form
+    ALTERNATIVE  webauthn-authenticator-passwordless
+  IRC steps: cannot be placed: the level of its auth-username-password-form step has ALTERNATIVE
+  steps and no REQUIRED one (...); a REQUIRED step there would make Keycloak skip those alternatives.
+```
+
+The IRC steps are REQUIRED, and Keycloak runs the ALTERNATIVE steps of a level only when that
+level has no REQUIRED one.  So a step put beside a password form that is one of several ways to
+log in would switch the others off, without any error.  The tool refuses such a flow before it
+changes anything, as it refuses a flow with more than one password step.  A client that overrides
+a flow does not use the realm's flow: the tool lists it but does not set it up.
 
 ## Password grant: why an account was refused
 
