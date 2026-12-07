@@ -41,6 +41,14 @@
             <scope>provided</scope>
         </dependency>
 
+        <!-- The shim jar: the scramSha256 policy and the hook this jar implements (installed next to this jar) -->
+        <dependency>
+            <groupId>io.github.evilnet</groupId>
+            <artifactId>keycloak-irc-shim</artifactId>
+            <version>1.0.0-SNAPSHOT</version>
+            <scope>provided</scope>
+        </dependency>
+
         <!-- JSON serialization (bundled into JAR) -->
         <dependency>
             <groupId>com.google.code.gson</groupId>

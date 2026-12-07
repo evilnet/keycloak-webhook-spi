@@ -5,15 +5,17 @@ FROM maven:3.9-eclipse-temurin-17 AS builder
 
 WORKDIR /build
 
+# The shim jar first: the webhook jar compiles against it
+COPY shim/ shim/
+RUN mvn -f shim/pom.xml clean install -DskipTests -B
+
 # Copy pom.xml first for dependency caching
 COPY pom.xml .
-COPY shim/pom.xml shim/
-RUN mvn dependency:go-offline -B && mvn -f shim/pom.xml dependency:go-offline -B
+RUN mvn dependency:go-offline -B
 
 # Copy source and build
 COPY src/ src/
-COPY shim/src/ shim/src/
-RUN mvn clean package -DskipTests -B && mvn -f shim/pom.xml clean package -DskipTests -B
+RUN mvn clean package -DskipTests -B
 
 # Stage 2: Keycloak with both jars installed
 FROM quay.io/keycloak/keycloak:26.0.0
