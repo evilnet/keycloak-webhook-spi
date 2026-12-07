@@ -3,6 +3,7 @@
 
     irc_realm_setup.py --url U --realm R --admin-user A --admin-pass-env VAR [--service-client CLIENT]
                        [--drop-legacy-scram-attributes]
+    irc_realm_setup.py --url U --realm R --admin-user A --admin-pass-env VAR --show-flows
 
 Creates the realm role `irc-read-credentials` (GET /realms/R/irc/credentials/{username}) and,
 with --service-client, grants it to that client's service account.
@@ -18,7 +19,16 @@ and binds both copies to the realm:
   (sub-)flow, since only that form's request carries the password.
 
 A copy an earlier version set up is brought to this layout.  If a bound flow has no password
-step, it exits 1 before changing anything.
+step, it exits 1 before changing anything.  So it does when a step cannot go in without changing
+what the flow's other steps do: the IRC steps are REQUIRED, and Keycloak runs the ALTERNATIVE
+steps of a level only when that level has no REQUIRED one, so a password step that is one of
+several alternatives (next to a passwordless login, say) is refused.
+
+With --show-flows the tool only prints: the flows the realm binds for browser and direct-grant
+logins and the flow of every client that overrides one, each as a tree of its steps with their
+requirements, and whether the IRC steps can be placed in it.  It reads only, needs neither jar,
+and never prints a step's configuration.  Run it first on a realm whose flows were customised.
+A client that overrides a flow does not use the realm's: the tool does not set such a flow up.
 
 Before anything else it checks that Keycloak has both jars' providers loaded (the shim jar's
 password policy and login steps, the webhook jar's hooks behind them and its credential type),
@@ -128,6 +138,109 @@ def _q(value):
     return urllib.parse.quote(value, safe="")
 
 
+def placement_problem(executions, password_step, placement, ignore=()):
+    """Why the IRC steps cannot go into this flow without changing what its other steps do; None when they can.
+
+    The IRC steps are REQUIRED.  Keycloak runs the ALTERNATIVE steps of a level only when that level has
+    no REQUIRED one, so a REQUIRED step put beside alternatives (a password form that is one of several
+    ways to log in, say) silently switches the other alternatives off.  A level that already has a REQUIRED
+    step is not changed by another one.  DISABLED steps and the `ignore` providers (the IRC steps
+    themselves) do not count.
+    """
+    live = [e for e in executions if e.get("requirement") != "DISABLED" and e.get("providerId") not in ignore]
+    passwords = [e for e in live if e.get("providerId") == password_step]
+    if not passwords:
+        return "it has no enabled %s step" % password_step
+    if len(passwords) > 1:
+        return ("it has %d %s steps, and the IRC steps can follow only one" % (len(passwords), password_step))
+    if placement == LAST:
+        level, where = [e for e in live if e["level"] == 0], "the top level of the flow"
+    else:
+        level, where = [e for e in _siblings(executions, passwords[0]) if e in live], "the level of its %s step" % password_step
+    alternatives = [e for e in level if e.get("requirement") == "ALTERNATIVE"]
+    if alternatives and not any(e.get("requirement") == "REQUIRED" for e in level):
+        return ("%s has ALTERNATIVE steps and no REQUIRED one (%s); a REQUIRED step there would make Keycloak "
+                "skip those alternatives" % (where, ", ".join(_label(e) for e in alternatives)))
+    return None
+
+
+def _label(execution):
+    if execution.get("authenticationFlow"):
+        return 'sub-flow "%s"' % execution.get("displayName")
+    return execution.get("providerId") or execution.get("displayName") or "?"
+
+
+def _tree(executions):
+    """One line per execution: indented by level, its requirement, what it is, whether it has a configuration."""
+    return ["%s%-11s  %s%s" % ("  " * (e.get("level", 0) + 1), e.get("requirement"), _label(e),
+                               "  [configured]" if e.get("authenticationConfig") else "")
+            for e in executions]
+
+
+# What a binding's flow must hold for the IRC steps, by the realm's binding and by a client's override key.
+_PLACEMENTS = {binding: (password_step, placement, steps) for _, binding, password_step, placement, steps in FLOW_COPIES}
+_OVERRIDE_KEYS = {"browser": "browserFlow", "direct_grant": "directGrantFlow"}
+
+
+def show_flows(session, realm):
+    """Print the flows the realm binds for browser and direct-grant logins, and every client's override, as trees.
+
+    Reads only, and needs neither jar.  A step's configuration is never printed, only that it has one.
+    """
+    r = _q(realm)
+    _, rep = session.request("GET", "/admin/realms/%s" % r)
+    _, flows = session.request("GET", "/admin/realms/%s/authentication/flows" % r)
+    by_alias = {f["alias"]: f for f in flows}
+    by_id = {f.get("id"): f for f in flows}
+
+    def show(heading, alias, binding):
+        flow = by_alias.get(alias)
+        print('%s: "%s" (%s)' % (heading, alias, "no such flow" if flow is None
+                                 else "built-in" if flow.get("builtIn") else "custom"))
+        if flow is None:
+            return
+        _, executions = session.request("GET", "/admin/realms/%s/authentication/flows/%s/executions" % (r, _q(alias)))
+        for line in _tree(executions):
+            print(line)
+        password_step, placement, steps = _PLACEMENTS[binding]
+        present = [p for p in steps if any(e.get("providerId") == p for e in executions)]
+        problem = placement_problem(executions, password_step, placement, ignore=steps)
+        if problem:
+            print("  IRC steps: cannot be placed: %s." % problem)
+        elif present:
+            print("  IRC steps: can be placed; already here: %s." % ", ".join(present))
+        elif placement == LAST:
+            print("  IRC steps: can be placed (%s, as the last top-level steps)." % ", ".join(steps))
+        else:
+            print("  IRC steps: can be placed (%s, directly after %s)." % (", ".join(steps), password_step))
+        print()
+
+    print("Realm %s" % realm)
+    print()
+    for _, binding, _, _, _ in FLOW_COPIES:
+        show(binding, rep.get(binding), binding)
+    overrides = []
+    first = 0
+    while True:
+        _, clients = session.request("GET", "/admin/realms/%s/clients?first=%d&max=100" % (r, first))
+        for c in clients:
+            for key, flow_id in sorted((c.get("authenticationFlowBindingOverrides") or {}).items()):
+                if flow_id:
+                    overrides.append((c.get("clientId"), key, flow_id))
+        if len(clients) < 100:
+            break
+        first += 100
+    if not overrides:
+        print("No client overrides a flow.")
+    for client, key, flow_id in overrides:
+        flow = by_id.get(flow_id)
+        alias = flow["alias"] if flow else flow_id
+        if key in _OVERRIDE_KEYS:
+            show('client "%s" overrides %s' % (client, key), alias, _OVERRIDE_KEYS[key])
+        else:
+            print('client "%s" overrides %s: "%s"' % (client, key, alias))
+
+
 def plan_flows(session, realm):
     """Check both bindings before anything is written;
     returns [(copy, binding, password step, placement, steps, flow to copy or None, whether to bind the copy)].
@@ -163,6 +276,11 @@ def plan_flows(session, realm):
         if not any(e.get("providerId") == password_step for e in executions):
             raise RuntimeError("flow %r (the realm's %s) has no %s step"
                                % (copy if source is None else source, binding, password_step))
+        problem = placement_problem(executions, password_step, placement, ignore=steps)
+        if problem:
+            raise RuntimeError("flow %r (the realm's %s) cannot take the IRC steps as it is: %s.  Nothing was "
+                               "changed; --show-flows prints the realm's flows"
+                               % (copy if source is None else source, binding, problem))
         plan.append((copy, binding, password_step, placement, steps, source, bind))
     return plan
 
@@ -340,6 +458,9 @@ def main(argv=None):
     p.add_argument("--admin-user", required=True)
     p.add_argument("--admin-pass-env", required=True, help="name of the environment variable holding the admin password")
     p.add_argument("--service-client", help="client whose service account gets the roles")
+    p.add_argument("--show-flows", action="store_true",
+                   help="print the realm's browser and direct-grant flows and every client's override, and stop; "
+                        "changes nothing and needs neither jar")
     p.add_argument("--drop-legacy-scram-attributes", action="store_true",
                    help="remove the scram_sha256_* and x3_scram_* user attributes from every user")
     a = p.parse_args(argv)
@@ -349,6 +470,9 @@ def main(argv=None):
         return 2
     try:
         session = Session(a.url, a.admin_user, password)
+        if a.show_flows:
+            show_flows(session, a.realm)
+            return 0
         check_providers(session)               # refuses before the first write
         flows = plan_flows(session, a.realm)   # so does this
         ensure_role(session, a.realm, a.service_client)

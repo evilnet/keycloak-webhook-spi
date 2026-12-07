@@ -229,6 +229,181 @@ class PlanAnUnboundCopy(unittest.TestCase):
             self.assertIn("is not a copy of", str(raised.exception))
 
 
+def _step(provider, level=0, requirement="REQUIRED", flow=False, config=None):
+    e = {"providerId": None if flow else provider, "displayName": provider, "level": level,
+         "requirement": requirement, "authenticationFlow": flow}
+    if config:
+        e["authenticationConfig"] = config
+    return e
+
+
+BROWSER = [_step("auth-cookie", requirement="ALTERNATIVE"),
+           _step("identity-provider-redirector", requirement="ALTERNATIVE", config="cfg-1"),
+           _step("forms", requirement="ALTERNATIVE", flow=True),
+           _step("auth-username-password-form", level=1),
+           _step("Browser - Conditional 2FA", level=1, requirement="CONDITIONAL", flow=True),
+           _step("conditional-user-configured", level=2),
+           _step("auth-otp-form", level=2, requirement="ALTERNATIVE")]
+DIRECT = [_step("direct-grant-validate-username"), _step("direct-grant-validate-password"),
+          _step("Direct Grant - Conditional OTP", requirement="CONDITIONAL", flow=True),
+          _step("conditional-user-configured", level=1), _step("direct-grant-validate-otp", level=1)]
+# A custom browser flow: the password form is one of two alternatives at its level.
+PASSWORDLESS = [_step("auth-cookie", requirement="ALTERNATIVE"),
+                _step("login", requirement="ALTERNATIVE", flow=True),
+                _step("auth-username-password-form", level=1, requirement="ALTERNATIVE"),
+                _step("webauthn-authenticator-passwordless", level=1, requirement="ALTERNATIVE")]
+
+
+class PlacementCheck(unittest.TestCase):
+    """Whether the IRC steps can go into a flow without changing what the flow's other steps do."""
+
+    def problem(self, executions, password_step, placement):
+        return irc_realm_setup.placement_problem(executions, password_step, placement)
+
+    def test_the_built_in_flows_are_fine(self):
+        self.assertIsNone(self.problem(BROWSER, "auth-username-password-form", irc_realm_setup.AFTER_PASSWORD))
+        self.assertIsNone(self.problem(DIRECT, "direct-grant-validate-password", irc_realm_setup.LAST))
+
+    def test_a_password_form_among_alternatives_is_a_problem_naming_them(self):
+        problem = self.problem(PASSWORDLESS, "auth-username-password-form", irc_realm_setup.AFTER_PASSWORD)
+        self.assertIn("ALTERNATIVE", problem)
+        self.assertIn("webauthn-authenticator-passwordless", problem)
+        self.assertIn("auth-username-password-form", problem)
+
+    def test_a_disabled_sibling_does_not_count(self):
+        flow = [_step("auth-username-password-form"), _step("auth-otp-form", requirement="DISABLED")]
+        self.assertIsNone(self.problem(flow, "auth-username-password-form", irc_realm_setup.AFTER_PASSWORD))
+        flow = DIRECT + [_step("some-old-step", requirement="DISABLED")]
+        self.assertIsNone(self.problem(flow, "direct-grant-validate-password", irc_realm_setup.LAST))
+
+    def test_an_alternative_at_the_top_of_a_direct_grant_flow_is_a_problem(self):
+        flow = [_step("direct-grant-validate-password", requirement="ALTERNATIVE"),
+                _step("custom-token-check", requirement="ALTERNATIVE")]
+        problem = self.problem(flow, "direct-grant-validate-password", irc_realm_setup.LAST)
+        self.assertIn("ALTERNATIVE", problem)
+        self.assertIn("custom-token-check", problem)
+
+    def test_a_level_that_already_has_a_required_step_is_not_changed_by_another(self):
+        # Keycloak already skips these alternatives: a second REQUIRED step changes nothing.
+        flow = [_step("direct-grant-validate-username"),
+                _step("direct-grant-validate-password", requirement="ALTERNATIVE"),
+                _step("custom-token-check", requirement="ALTERNATIVE")]
+        self.assertIsNone(self.problem(flow, "direct-grant-validate-password", irc_realm_setup.LAST))
+
+    def test_an_irc_step_already_there_does_not_hide_the_problem(self):
+        flow = PASSWORDLESS[:3] + [_step("irc-credential-sync", level=1)] + PASSWORDLESS[3:]
+        self.assertIsNotNone(irc_realm_setup.placement_problem(
+            flow, "auth-username-password-form", irc_realm_setup.AFTER_PASSWORD, ignore=("irc-credential-sync",)))
+
+    def test_an_alternative_below_the_top_of_a_direct_grant_flow_is_fine(self):
+        # The IRC steps go last at the top level; alternatives inside a sub-flow are not their siblings.
+        flow = [_step("direct-grant-validate-username"), _step("direct-grant-validate-password"),
+                _step("second factor", requirement="CONDITIONAL", flow=True),
+                _step("direct-grant-validate-otp", level=1, requirement="ALTERNATIVE"),
+                _step("custom-otp", level=1, requirement="ALTERNATIVE")]
+        self.assertIsNone(self.problem(flow, "direct-grant-validate-password", irc_realm_setup.LAST))
+
+    def test_two_password_steps_are_a_problem(self):
+        flow = BROWSER + [_step("other login", requirement="ALTERNATIVE", flow=True),
+                          _step("auth-username-password-form", level=1)]
+        problem = self.problem(flow, "auth-username-password-form", irc_realm_setup.AFTER_PASSWORD)
+        self.assertIn("2", problem)
+        self.assertIn("auth-username-password-form", problem)
+
+
+class ReadOnlyKeycloak:
+    """Answers the admin API's GETs for a realm's flows and clients; anything else is a test failure."""
+
+    def __init__(self, bindings, flows, clients=(), built_in=("browser", "direct grant")):
+        self.bindings, self.flows, self.clients, self.built_in = bindings, flows, list(clients), built_in
+        self.calls = []
+
+    def request(self, method, path, body=None, ok=(200, 201, 204)):
+        self.calls.append((method, path))
+        assert method == "GET", (method, path)
+        if path.endswith("/authentication/flows"):
+            return 200, [{"id": "id-" + a, "alias": a, "builtIn": a in self.built_in} for a in self.flows]
+        if path.endswith("/executions"):
+            return 200, self.flows[urllib.parse.unquote(path.split("/flows/")[1].rsplit("/", 1)[0])]
+        if "/clients?" in path:
+            first = int(path.split("first=")[1].split("&")[0])
+            return 200, self.clients[first:first + 100]
+        return 200, dict(self.bindings)
+
+
+class RefusesAFlowItWouldChange(unittest.TestCase):
+    def test_a_password_form_among_alternatives_is_refused_before_any_write(self):
+        kc = ReadOnlyKeycloak({"browserFlow": "passwordless", "directGrantFlow": "direct grant"},
+                              {"passwordless": PASSWORDLESS, "direct grant": DIRECT})
+        with self.assertRaises(RuntimeError) as raised:
+            irc_realm_setup.plan_flows(kc, "r")   # ReadOnlyKeycloak fails the test on anything but a GET
+        message = str(raised.exception)
+        self.assertIn("passwordless", message)
+        self.assertIn("ALTERNATIVE", message)
+        self.assertIn("--show-flows", message)
+
+    def test_the_built_in_flows_are_planned(self):
+        kc = ReadOnlyKeycloak({"browserFlow": "browser", "directGrantFlow": "direct grant"},
+                              {"browser": BROWSER, "direct grant": DIRECT})
+        self.assertEqual([entry[0] for entry in irc_realm_setup.plan_flows(kc, "r")],
+                         ["irc direct grant", "irc browser"])
+
+
+class ShowFlows(unittest.TestCase):
+    def show(self, kc):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            irc_realm_setup.show_flows(kc, "r")
+        return out.getvalue()
+
+    def test_it_prints_each_bound_flow_as_a_tree_and_only_reads(self):
+        kc = ReadOnlyKeycloak({"browserFlow": "browser", "directGrantFlow": "direct grant"},
+                              {"browser": BROWSER, "direct grant": DIRECT})
+        lines = self.show(kc).splitlines()
+        i = lines.index('browserFlow: "browser" (built-in)')
+        self.assertEqual(lines[i + 1:i + 8], [
+            "  ALTERNATIVE  auth-cookie",
+            "  ALTERNATIVE  identity-provider-redirector  [configured]",
+            '  ALTERNATIVE  sub-flow "forms"',
+            "    REQUIRED     auth-username-password-form",
+            '    CONDITIONAL  sub-flow "Browser - Conditional 2FA"',
+            "      REQUIRED     conditional-user-configured",
+            "      ALTERNATIVE  auth-otp-form",
+        ])
+        self.assertIn('directGrantFlow: "direct grant" (built-in)', lines)
+        self.assertTrue(all(method == "GET" for method, _ in kc.calls))
+        self.assertNotIn("cfg-1", "\n".join(lines))   # a step's configuration is never printed, only that it has one
+
+    def test_it_says_where_the_irc_steps_would_go_and_when_they_cannot(self):
+        fine = self.show(ReadOnlyKeycloak({"browserFlow": "browser", "directGrantFlow": "direct grant"},
+                                          {"browser": BROWSER, "direct grant": DIRECT}))
+        self.assertIn("IRC steps: can be placed", fine)
+        self.assertNotIn("cannot be placed", fine)
+        custom = self.show(ReadOnlyKeycloak({"browserFlow": "passwordless", "directGrantFlow": "direct grant"},
+                                            {"passwordless": PASSWORDLESS, "direct grant": DIRECT}))
+        self.assertIn('browserFlow: "passwordless" (custom)', custom)
+        self.assertIn("IRC steps: cannot be placed", custom)
+        self.assertIn("webauthn-authenticator-passwordless", custom)
+
+    def test_it_lists_clients_that_override_a_flow_with_that_flow(self):
+        clients = [{"clientId": "account", "authenticationFlowBindingOverrides": {}},
+                   {"clientId": "ircd", "authenticationFlowBindingOverrides": {"direct_grant": "id-ircd grant"}}]
+        kc = ReadOnlyKeycloak({"browserFlow": "browser", "directGrantFlow": "direct grant"},
+                              {"browser": BROWSER, "direct grant": DIRECT,
+                               "ircd grant": [_step("direct-grant-validate-username"),
+                                              _step("direct-grant-validate-password")]}, clients)
+        text = self.show(kc)
+        self.assertIn('client "ircd" overrides direct_grant: "ircd grant" (custom)', text)
+        self.assertNotIn('client "account"', text)
+        after = text[text.index('client "ircd"'):].splitlines()
+        self.assertEqual(after[1:3], ["  REQUIRED     direct-grant-validate-username",
+                                      "  REQUIRED     direct-grant-validate-password"])
+
+    def test_no_override_is_said_plainly(self):
+        text = self.show(ReadOnlyKeycloak({"browserFlow": "browser", "directGrantFlow": "direct grant"},
+                                          {"browser": BROWSER, "direct grant": DIRECT}))
+        self.assertIn("No client overrides a flow.", text)
+
 
 if __name__ == "__main__":
     unittest.main()
