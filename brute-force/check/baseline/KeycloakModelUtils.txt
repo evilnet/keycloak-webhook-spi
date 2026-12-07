@@ -1,0 +1,4 @@
+public final class org.keycloak.models.utils.KeycloakModelUtils {
+  public static void runJobInTransaction(org.keycloak.models.KeycloakSessionFactory, org.keycloak.models.KeycloakContext, org.keycloak.models.KeycloakSessionTask);
+  public static void runJobInTransaction(org.keycloak.models.KeycloakSessionFactory, org.keycloak.models.KeycloakSessionTask);
+}

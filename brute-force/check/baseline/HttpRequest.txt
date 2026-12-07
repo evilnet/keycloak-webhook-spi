@@ -1,0 +1,4 @@
+public interface org.keycloak.http.HttpRequest {
+  public abstract jakarta.ws.rs.core.HttpHeaders getHttpHeaders();
+  public abstract jakarta.ws.rs.core.MultivaluedMap<java.lang.String, java.lang.String> getDecodedFormParameters();
+}

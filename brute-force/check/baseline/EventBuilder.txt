@@ -1,0 +1,12 @@
+public class org.keycloak.events.EventBuilder {
+  public org.keycloak.events.EventBuilder detail(java.lang.String, java.lang.String);
+  public org.keycloak.events.EventBuilder detail(java.lang.String, java.util.Collection<java.lang.String>);
+  public org.keycloak.events.EventBuilder detail(java.lang.String, java.util.stream.Stream<java.lang.String>);
+  public org.keycloak.events.EventBuilder event(org.keycloak.events.EventType);
+  public org.keycloak.events.EventBuilder ipAddress(java.lang.String);
+  public org.keycloak.events.EventBuilder user(java.lang.String);
+  public org.keycloak.events.EventBuilder user(org.keycloak.models.UserModel);
+  public org.keycloak.events.EventBuilder(org.keycloak.models.RealmModel, org.keycloak.models.KeycloakSession);
+  public org.keycloak.events.EventBuilder(org.keycloak.models.RealmModel, org.keycloak.models.KeycloakSession, org.keycloak.common.ClientConnection);
+  public void success();
+}

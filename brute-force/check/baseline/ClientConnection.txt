@@ -1,0 +1,3 @@
+public interface org.keycloak.common.ClientConnection {
+  public default java.lang.String getRemoteAddr();
+}

@@ -1,0 +1,4 @@
+public final class org.keycloak.events.EventType extends java.lang.Enum<org.keycloak.events.EventType> implements org.keycloak.util.EnumWithStableIndex {
+  public static final org.keycloak.events.EventType USER_DISABLED_BY_TEMPORARY_LOCKOUT;
+  public static final org.keycloak.events.EventType USER_DISABLED_BY_TEMPORARY_LOCKOUT_ERROR;
+}
