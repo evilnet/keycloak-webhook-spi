@@ -83,8 +83,8 @@ public class IrcCertfpResource {
             record(EventType.UPDATE_CREDENTIAL, realm, user, stringField(o, "sha256"));
         }
         return switch (result) {
-            case ADDED -> RoleGate.reply(Response.Status.CREATED, entry(certs, user, sha512));
-            case ALREADY_PRESENT -> RoleGate.reply(Response.Status.OK, entry(certs, user, sha512));
+            case ADDED -> RoleGate.reply(Response.Status.CREATED, entry(certs, realm, user, sha512));
+            case ALREADY_PRESENT -> RoleGate.reply(Response.Status.OK, entry(certs, realm, user, sha512));
             case TAKEN -> RoleGate.reply(Response.Status.CONFLICT, Map.of("error", "taken"));
             case NAME_IN_USE -> RoleGate.reply(Response.Status.CONFLICT, Map.of("error", "name_in_use"));
             case BAD_NAME -> RoleGate.reply(Response.Status.BAD_REQUEST, Map.of("error", "bad_name"));
@@ -143,9 +143,9 @@ public class IrcCertfpResource {
                 .success();
     }
 
-    private static Map<String, Object> entry(IrcCertfpCredentialProvider certs, UserModel user, String sha512) {
-        return certs.certificates(user).stream().filter(c -> c.sha512().equals(sha512))
-                .findFirst().map(IrcCertfpResource::entry).orElseThrow();
+    /** The certificate as stored now: the request's own user model may predate a request that ran just before it. */
+    private static Map<String, Object> entry(IrcCertfpCredentialProvider certs, RealmModel realm, UserModel user, String sha512) {
+        return certs.certificate(realm, user, sha512).map(IrcCertfpResource::entry).orElseThrow();
     }
 
     private static Map<String, Object> entry(Certificate c) {

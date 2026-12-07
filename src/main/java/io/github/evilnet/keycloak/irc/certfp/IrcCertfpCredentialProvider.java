@@ -3,6 +3,7 @@ package io.github.evilnet.keycloak.irc.certfp;
 import com.google.gson.Gson;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import jakarta.persistence.LockModeType;
 import jakarta.ws.rs.core.Response;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -10,8 +11,10 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.stream.Stream;
 import org.keycloak.common.util.Time;
+import org.keycloak.connections.jpa.JpaConnectionProvider;
 import org.keycloak.credential.CredentialModel;
 import org.keycloak.credential.CredentialProvider;
 import org.keycloak.credential.CredentialTypeMetadata;
@@ -21,6 +24,7 @@ import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
 import org.keycloak.models.UserProvider;
 import org.keycloak.models.cache.UserCache;
+import org.keycloak.models.jpa.entities.RealmEntity;
 import org.keycloak.services.ErrorResponse;
 
 /**
@@ -43,6 +47,10 @@ import org.keycloak.services.ErrorResponse;
  * The ircd's login lookup searches it.  Keycloak's own removals (account page, account console,
  * admin API) never call {@link #deleteCredential}; {@link IrcCertfpMirrorListener} reconciles after
  * them.</p>
+ *
+ * <p>Every change runs one at a time per realm ({@link #oneAtATime}): the check that nobody else
+ * holds a certificate, the write, and the rewrite of the index are several steps, and two requests
+ * at the same moment could each pass the other's check.</p>
  */
 public class IrcCertfpCredentialProvider implements CredentialProvider<CredentialModel> {
 
@@ -108,7 +116,11 @@ public class IrcCertfpCredentialProvider implements CredentialProvider<Credentia
         if (!Fingerprints.acceptableName(name)) {
             return AddResult.BAD_NAME;
         }
-        for (Certificate c : certificates(user)) {
+        oneAtATime(session, realm);
+        // Read from the database now that the lock is held: the cached user may predate a request
+        // that held the lock just before this one.
+        UserModel fresh = storedUser(session, realm, user);
+        for (Certificate c : certificates(fresh)) {
             boolean same256 = c.sha256().equals(sha256);
             boolean same512 = c.sha512().equals(sha512);
             if (same256 && same512) {
@@ -118,7 +130,7 @@ public class IrcCertfpCredentialProvider implements CredentialProvider<Credentia
                 return AddResult.BAD_FINGERPRINT;
             }
         }
-        if (nameInUse(user, name)) {
+        if (nameInUse(fresh, name)) {
             return AddResult.NAME_IN_USE;
         }
         if (heldByAnother(realm, user, sha256)) {
@@ -147,7 +159,8 @@ public class IrcCertfpCredentialProvider implements CredentialProvider<Credentia
         if (!Fingerprints.wellFormedSha512(sha512)) {
             return false;
         }
-        List<String> ids = stored(user).filter(c -> c.sha512().equals(sha512)).map(Certificate::credentialId).toList();
+        oneAtATime(session, realm);
+        List<String> ids = stored(storedUser(session, realm, user)).filter(c -> c.sha512().equals(sha512)).map(Certificate::credentialId).toList();
         if (ids.isEmpty()) {
             return false;
         }
@@ -164,6 +177,11 @@ public class IrcCertfpCredentialProvider implements CredentialProvider<Credentia
         return oncePerCertificate(stored(user)
                 .sorted(Comparator.comparing(Certificate::createdDate, Comparator.nullsFirst(Comparator.naturalOrder())))
                 .toList());
+    }
+
+    /** The user's certificate with this SHA-512 as Keycloak's database has it now. */
+    public Optional<Certificate> certificate(RealmModel realm, UserModel user, String sha512) {
+        return certificates(storedUser(session, realm, user)).stream().filter(c -> c.sha512().equals(sha512)).findFirst();
     }
 
     /** Keeps the first entry of each SHA-512, in order. */
@@ -197,7 +215,7 @@ public class IrcCertfpCredentialProvider implements CredentialProvider<Credentia
         String sha512 = stringField(data, "sha512");
         switch (add(realm, user, sha256, sha512, credential.getUserLabel())) {
             case ADDED, ALREADY_PRESENT:
-                return user.credentialManager().getStoredCredentialsByTypeStream(TYPE)
+                return storedUser(session, realm, user).credentialManager().getStoredCredentialsByTypeStream(TYPE)
                         .filter(c -> {
                             Certificate cert = certificateOf(c);
                             return cert != null && cert.sha512().equals(sha512);
@@ -218,6 +236,7 @@ public class IrcCertfpCredentialProvider implements CredentialProvider<Credentia
 
     @Override
     public boolean deleteCredential(RealmModel realm, UserModel user, String credentialId) {
+        oneAtATime(session, realm);
         boolean removed = user.credentialManager().removeStoredCredentialById(credentialId);
         reconcile(session, realm, user.getId());
         return removed;
@@ -235,6 +254,7 @@ public class IrcCertfpCredentialProvider implements CredentialProvider<Credentia
      * @return true when the attribute was rewritten
      */
     public static boolean reconcile(KeycloakSession session, RealmModel realm, String userId) {
+        oneAtATime(session, realm);
         UserModel local = session.getProvider(UserProvider.class).getUserById(realm, userId);
         UserModel user = local != null ? local : session.users().getUserById(realm, userId);
         if (user == null) {
@@ -255,6 +275,29 @@ public class IrcCertfpCredentialProvider implements CredentialProvider<Credentia
             cache.evict(realm, local);
         }
         return true;
+    }
+
+    /**
+     * Makes this request wait for any other that is changing certificates in the realm, and makes
+     * the next one wait for this: a write lock on the realm's database row, which the database
+     * holds until this request's transaction ends, on every node.  (Keycloak 26 has no named lock
+     * a provider can take; its database lock knows three fixed names.)  Taking it again in the same
+     * request does nothing.  It keeps two requests apart only where the request that waited then
+     * reads what the other committed: the default on PostgreSQL and H2 (READ COMMITTED), not on a
+     * database that gives a transaction one snapshot for its whole length (MySQL and MariaDB by
+     * default).
+     */
+    static void oneAtATime(KeycloakSession session, RealmModel realm) {
+        JpaConnectionProvider jpa = session.getProvider(JpaConnectionProvider.class);
+        if (jpa != null) {
+            jpa.getEntityManager().find(RealmEntity.class, realm.getId(), LockModeType.PESSIMISTIC_WRITE);
+        }
+    }
+
+    /** The user as Keycloak's database has it now, not as the cache had it; the given model when there is no local record. */
+    private static UserModel storedUser(KeycloakSession session, RealmModel realm, UserModel user) {
+        UserModel local = session.getProvider(UserProvider.class).getUserById(realm, user.getId());
+        return local != null ? local : user;
     }
 
     /** True when {@code stored} holds exactly the values of {@code wanted} (distinct), in any order and each once. */

@@ -865,7 +865,10 @@ A certificate stays valid across a password change: changing the password does n
 An admin can also load one through the admin API as a credential
 (`{"type": "irc-certfp", "userLabel": "<name>", "credentialData": "{\"sha256\": ..., \"sha512\": ...}"}`);
 it goes through the same checks (400 for a malformed pair or name, 409 for a certificate another
-user holds, nothing changed for one the user already has).
+user holds, nothing changed for one the user already has).  Loading a certificate gives whoever
+holds its key a login to the account.  Like a loaded SCRAM verifier it goes through the user
+update, which needs the right to manage the user, not the right to reset passwords (see "Who can
+load one" under "SCRAM verifier").
 
 The user sees the certificates on the account page ("IRC login (certificate)") and can remove
 them there; there is no set-up action, so the entry is shown only to a user who has one.  Adding
@@ -904,9 +907,17 @@ Keycloak's own user storage, so it also works for a user linked to a READ_ONLY L
   credential instead.
 - A certificate is `taken` when another user's attribute holds its SHA-256, so a value with no
   credential behind it on another user blocks the real owner with 409 until it is cleared.
-- There is no unique constraint behind that check: two adds of the same certificate at the same
-  moment (by two users, or twice by one) can both succeed, so an IRC server must refuse a lookup
-  that finds two users.  A certificate one user holds twice is listed once (under its oldest
+- Certificate changes run one at a time per realm.  The check, the write and the rewrite of the
+  attribute are several steps, so every add, removal and rewrite first takes a write lock on the
+  realm's row in Keycloak's database, which the database holds until that request's transaction
+  ends, on every node.  Two adds of one certificate at the same moment (by two users, or twice by
+  one) therefore end as one add and one refusal (or one add and one "already there"), and two
+  different certificates added to one user at the same moment both reach the attribute.
+- The lock is not a unique constraint.  It holds where the request that waited then reads what
+  the other one committed, which is the default on PostgreSQL (READ COMMITTED).  On a database
+  that gives a transaction one snapshot for its whole length (MySQL and MariaDB by default) two
+  adds at the same moment can still both succeed, so an IRC server must refuse a lookup that
+  finds two users.  A certificate one user holds twice is listed once (under its oldest
   credential's name), and a removal through the IRC endpoint removes every copy.
 
 The set-up tool creates `irc-manage-certfp` beside `irc-read-credentials` (and grants both to
