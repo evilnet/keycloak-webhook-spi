@@ -7,6 +7,8 @@ import jakarta.ws.rs.core.UriInfo;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
@@ -51,7 +53,7 @@ final class IrcBruteForceProtector implements BruteForceProtector {
      * logged for (both keyed by the realm's id and the client id). Two sets, so debug lines never use
      * up the warning's room.
      */
-    record Node(Settings settings, InFlight inFlight, KeyLocks userLocks, KeyLocks sourceLocks,
+    record Node(Settings settings, SlotLocks slots, long slotWaitMillis, KeyLocks userLocks, KeyLocks sourceLocks,
             Set<String> warnedRealms, LogOnce ignoredHeaders, LogOnce unmarkedRelays) {
     }
 
@@ -60,6 +62,10 @@ final class IrcBruteForceProtector implements BruteForceProtector {
     private final KeycloakSession session;
     private final Node node;
     private final Settings settings;
+    /** The slots this request holds, and whether their release at the end of the request is arranged. */
+    private final List<SlotLocks.Held> held = new ArrayList<>();
+    private final Set<String> heldKeys = new HashSet<>();
+    private boolean releaseEnlisted;
 
     IrcBruteForceProtector(KeycloakSession session, Node node) {
         this.session = session;
@@ -235,25 +241,19 @@ final class IrcBruteForceProtector implements BruteForceProtector {
         }
 
         // The slots first, then the records: whoever held them has committed its count by now.
+        // A slot this request already holds (an earlier check) is not taken again.
         List<String> keys = Rules.slotKeys(realm.getId(), userId, src, familiar, settings.sourceLimit());
-        String owner = Thread.currentThread().getName() + "#" + Thread.currentThread().getId();
-        List<String> taken = node.inFlight().enterAll(keys, owner);
-        if (taken == null) {
-            logRefusal(ctx, userId, src, "in-flight"); // nothing counted, nothing held
-            return true;
-        }
-        if (!taken.isEmpty()) {
-            session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {
-                @Override
-                protected void commitImpl() {
-                    node.inFlight().releaseAll(taken, owner);
-                }
-
-                @Override
-                protected void rollbackImpl() {
-                    node.inFlight().releaseAll(taken, owner);
-                }
-            });
+        List<String> missing = keys.stream().filter(key -> !heldKeys.contains(key)).toList();
+        SlotLocks.Held taken = null;
+        if (!missing.isEmpty()) {
+            taken = node.slots().acquire(missing, node.slotWaitMillis());
+            if (taken == null) {
+                logRefusal(ctx, userId, src, "in-flight"); // waited its turn in vain: nothing counted, nothing held
+                return true;
+            }
+            if (!holdUntilTheRequestEnds(taken, userId, src)) {
+                taken = null;   // could not be held: read the records without it
+            }
         }
 
         Kind refused;
@@ -276,11 +276,59 @@ final class IrcBruteForceProtector implements BruteForceProtector {
             // (Keycloak answers it without a password check), so it holds no slot: the next attempt
             // need not wait for this request to end. Not so on the X.509 direct grant: its
             // authenticator reports a refused attempt as a failure, and that failure is counted.
-            node.inFlight().releaseAll(keys, owner);
+            // Only what this check took: a slot an earlier check of this request took is still needed.
+            if (taken != null) {
+                heldKeys.removeAll(taken.keys());
+                held.remove(taken);
+                node.slots().release(taken);
+            }
             logRefusal(ctx, userId, src, refused.name().toLowerCase(Locale.ROOT));
             return true;
         }
         return false;
+    }
+
+    /**
+     * Keeps the slots until the request's transaction ends, whichever way. False, with the slots given
+     * back, when they cannot be kept: Keycloak refuses to enlist once a commit has begun, and a slot
+     * that nothing would release would block the account's next logins.
+     */
+    private boolean holdUntilTheRequestEnds(SlotLocks.Held taken, String userId, Source src) {
+        try {
+            if (!releaseEnlisted) {
+                session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {
+                    @Override
+                    protected void commitImpl() {
+                        releaseSlots();
+                    }
+
+                    @Override
+                    protected void rollbackImpl() {
+                        releaseSlots();
+                    }
+                });
+                releaseEnlisted = true;
+            }
+            held.add(taken);
+            heldKeys.addAll(taken.keys());
+            return true;
+        } catch (RuntimeException | Error e) {
+            node.slots().release(taken);
+            log.warnf("irc-brute-force: could not hold the login slot for user %s from %s (%s); checking without it",
+                    userId, src.key(), e.getClass().getName());
+            if (e instanceof Error && !(e instanceof LinkageError)) {
+                throw (Error) e;
+            }
+            return false;
+        }
+    }
+
+    private void releaseSlots() {
+        for (SlotLocks.Held h : held) {
+            node.slots().release(h);
+        }
+        held.clear();
+        heldKeys.clear();
     }
 
     /** No authentication session: the admin REST API sees pair locks too; anyone else the pool only. */

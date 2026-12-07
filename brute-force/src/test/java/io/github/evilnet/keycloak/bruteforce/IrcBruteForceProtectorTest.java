@@ -284,7 +284,7 @@ class IrcBruteForceProtectorTest {
         /** {@code debugRoom}: how many clients' debug lines are remembered. */
         IrcBruteForceProtector protector(int debugRoom) {
             return new IrcBruteForceProtector(session, new IrcBruteForceProtector.Node(Settings.from(k -> null),
-                    new InFlight(10), new KeyLocks(4), new KeyLocks(4), ConcurrentHashMap.newKeySet(),
+                    new SlotLocks(), 50, new KeyLocks(4), new KeyLocks(4), ConcurrentHashMap.newKeySet(),
                     new LogOnce(debugRoom), new LogOnce(10)));
         }
     }
