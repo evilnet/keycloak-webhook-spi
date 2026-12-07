@@ -100,4 +100,11 @@ class LockoutMathTest {
         assertEquals(1, failWindow(w, 600, t + 600_001).failures());  // a new window starts
         assertFalse(windowLocked(w, 0, 600, t + 31));                 // limit 0 = off
     }
+
+    @Test
+    void poolLimitStopsAtTheLargestIntInsteadOfWrapping() {
+        LockSettings realm = new LockSettings(Integer.MAX_VALUE / 2, 60, 900, 1000, 60, 43200, false);
+        assertEquals(Integer.MAX_VALUE, realm.pool(3).failureFactor());
+        assertEquals(90, new LockSettings(30, 60, 900, 1000, 60, 43200, false).pool(3).failureFactor());
+    }
 }

@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.stream.Collectors;
 import org.keycloak.models.RealmModel;
 import org.keycloak.services.managers.BruteForceProtector;
+import org.keycloak.utils.StringUtil;
 
 /**
  * Whether this Keycloak has the interface the module was built against.
@@ -28,6 +29,7 @@ final class KeycloakFit {
         List<String> problems = new ArrayList<>(unimplemented(BruteForceProtector.class, IrcBruteForceProtector.class));
         // Keycloak methods the module calls that older versions do not have.
         problems.addAll(missing(RealmModel.class, "getMaxSecondaryAuthFailures"));
+        problems.addAll(missing(StringUtil.class, "removeControlCharacters", String.class));
         return problems;
     }
 

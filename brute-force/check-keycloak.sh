@@ -224,6 +224,7 @@ reset_counts() {
 #   shared-is-unknown           192.0.2.5
 #   source-limit                203.0.113.50
 #   parallel-two-addresses      198.51.100.32, 198.51.100.33 (both made familiar first)
+#   same-moment-logins-all-get-in 198.51.100.96 (made familiar first), 203.0.113.140-144 (each new)
 #   browser-flow-header-ignored 198.51.100.48, and its runner's own address
 #   public-relay-not-relay      203.0.113.120, 203.0.113.121, and its runner's own address
 #   pool-holds-under-burst      203.0.113.161-200 (40 strangers), 203.0.113.201
@@ -417,6 +418,30 @@ check_parallel_two_addresses() {
         ok=$((ok + $(printf '%s\n' "$out" | grep -c '^200$')))
     done
     [ "$ok" = 40 ] || { fail $name "expected all 40 parallel logins from familiar 198.51.100.32/.33 to succeed, $ok did"; return; }
+    pass $name
+}
+
+check_same_moment_logins_all_get_in() {
+    local name=same-moment-logins-all-get-in r out ok round code a
+    start_runner samemoment && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    # Several connections of one user logging in again at the same moment (after a netsplit, say),
+    # all from one address: each waits its turn, none is refused. First from a familiar address.
+    code=$(login "$r" relay owner right-password 198.51.100.96)
+    [ "$code" = 200 ] || { fail $name "setup: owner's familiar login from 198.51.100.96 returned $code"; return; }
+    ok=0
+    for round in $(seq 1 10); do
+        out=$(burst "$r" relay right-password owner 198.51.100.96 owner 198.51.100.96 owner 198.51.100.96 owner 198.51.100.96)
+        ok=$((ok + $(printf '%s\n' "$out" | grep -c '^200$')))
+    done
+    [ "$ok" = 40 ] || { fail $name "expected all 40 same-moment logins from familiar 198.51.100.96 to succeed, $ok did"; return; }
+    # Then from addresses the owner has never used: four at once from each, all strangers until
+    # the first of them has committed.
+    for a in 203.0.113.140 203.0.113.141 203.0.113.142 203.0.113.143 203.0.113.144; do
+        out=$(burst "$r" relay right-password owner $a owner $a owner $a owner $a)
+        [ "$(printf '%s\n' "$out" | grep -c '^200$')" = 4 ] \
+            || { fail $name "expected 4 same-moment logins from new address $a to succeed, got: $(echo $out)"; return; }
+    done
     pass $name
 }
 
@@ -886,7 +911,7 @@ check_detection_off() {
 }
 
 CHECKS="provider-active stranger-locked-owner-open pool-caps-spread nonrelay-header-ignored unmarked-relay-warns
-relay-no-header shared-is-unknown source-limit parallel-two-addresses browser-flow-header-ignored public-relay-not-relay
+relay-no-header shared-is-unknown source-limit parallel-two-addresses same-moment-logins-all-get-in browser-flow-header-ignored public-relay-not-relay
 pool-holds-under-burst spray-counts-under-burst pair-holds-under-burst familiar-sources-in-parallel
 console-shows-pair-lock console-unlock-releases-pair event-carries-source lock-ends password-grant-success-is-counted
 familiar-failures-keep-the-record familiar-failure-leaves-the-pool-clock pool-ignores-quick-login

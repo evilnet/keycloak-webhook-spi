@@ -16,6 +16,7 @@ import java.util.UUID;
 import org.jboss.logging.Logger;
 import org.keycloak.common.ClientConnection;
 import org.keycloak.common.util.Time;
+import org.keycloak.utils.StringUtil;
 import org.keycloak.events.Details;
 import org.keycloak.events.EventBuilder;
 import org.keycloak.events.EventType;
@@ -96,17 +97,53 @@ final class IrcBruteForceProtector implements BruteForceProtector {
         // session would need a second database connection while this one is held, and under a flood
         // the pool runs dry, the write fails and the attempt goes uncounted. The count is committed
         // with the request; the write locks are kept until then, so the next writer for this user or
-        // this source reads what this one wrote.
+        // this source reads what this one wrote. Strangers' logins are taken one at a time by the
+        // slots already, so a write lock is rarely waited for.
         List<String> writeKeys = new ArrayList<>(2);
         writeKeys.add(WRITE + Records.indexKey(realmId, userId));
         if (src.known() && settings.sourceLimit() > 0) {
             writeKeys.add(WRITE + Records.sourceKey(realmId, src));
+        }
+        // The count must not go with the request: if the request rolls back, the failure is written
+        // again, in a transaction of its own, once the rollback is done.
+        Runnable apart = () -> recordFailureApart(writeKeys, realmId, userId, src, now);
+        try {
+            session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {
+                @Override
+                protected void commitImpl() {
+                }
+
+                @Override
+                protected void rollbackImpl() {
+                    apart.run();
+                }
+            });
+        } catch (RuntimeException e) {
+            apart.run();   // a commit has begun: nothing written in this session now would be kept
+            return;
         }
         holdForWriting(writeKeys, userId, src);
         try {
             recordFailure(session, realm, userId, src, now);
         } catch (RuntimeException e) {
             log.errorf(e, "irc-brute-force: could not record a failed login for user %s from %s", userId, src.key());
+        }
+    }
+
+    /** Records a failure in a transaction of its own, under the write locks the request does not hold already. */
+    private void recordFailureApart(List<String> writeKeys, String realmId, String userId, Source src, long now) {
+        Set<String> already = RequestSlots.heldBy(session);
+        List<String> missing = writeKeys.stream().filter(key -> !already.contains(key)).toList();
+        SlotLocks.Held lock = missing.isEmpty() ? null : node.slots().acquire(missing, node.writeWaitMillis());
+        try {
+            KeycloakModelUtils.runJobInTransaction(session.getKeycloakSessionFactory(), session.getContext(),
+                    s -> recordFailure(s, s.realms().getRealm(realmId), userId, src, now));
+        } catch (RuntimeException e) {
+            log.errorf(e, "irc-brute-force: could not record a failed login for user %s from %s", userId, src.key());
+        } finally {
+            if (lock != null) {
+                node.slots().release(lock);
+            }
         }
     }
 
@@ -448,7 +485,9 @@ final class IrcBruteForceProtector implements BruteForceProtector {
     private static String grantType(KeycloakContext ctx) {
         HttpRequest request = request(ctx);
         MultivaluedMap<String, String> form = request == null ? null : request.getDecodedFormParameters();
-        return form == null ? null : form.getFirst("grant_type");
+        // As the token endpoint reads it: Keycloak strips control characters from form values
+        // before it picks the grant, so "pass\0word" is the password grant there and here.
+        return form == null ? null : StringUtil.removeControlCharacters(form.getFirst("grant_type"));
     }
 
     private static LockSettings lockSettings(RealmModel realm) {

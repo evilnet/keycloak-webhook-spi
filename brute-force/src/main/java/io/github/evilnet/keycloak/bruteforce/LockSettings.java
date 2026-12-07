@@ -11,7 +11,9 @@ public record LockSettings(int failureFactor, int waitIncrementSeconds, int maxF
      * hold the pool locked with two requests a minute. Each address keeps the rule on its own count.
      */
     public LockSettings pool(int factor) {
-        return new LockSettings(failureFactor * factor, waitIncrementSeconds, maxFailureWaitSeconds,
+        // A realm may set any int: the product stops at the largest one instead of wrapping.
+        long limit = Math.min((long) failureFactor * factor, Integer.MAX_VALUE);
+        return new LockSettings((int) limit, waitIncrementSeconds, maxFailureWaitSeconds,
                 NEVER_QUICK, 0, maxDeltaTimeSeconds, multiple);
     }
 

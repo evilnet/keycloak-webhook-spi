@@ -23,6 +23,9 @@ What it does not do:
   or with no known address never becomes familiar (see [Shared addresses](#shared-addresses)), so
   for such an owner there is only the count of all strangers per account: whoever keeps guessing
   that account's password keeps it locked for them, as Keycloak's own protector would.
+- An IPv6 address counts as its /64 (`ipv6-prefix`). Someone who holds a larger block has many
+  such addresses (a /48 is 65,536 of them), so the limit for one address across accounts does
+  not hold them; the per-account limit for all strangers still does.
 - A login from a marked relay without an address (an older X3 or ircd, or one that has no
   address to send) is counted per account only, never under the relay's own address. A relay
   client that is not marked is another matter: see [Relay clients](#relay-clients).
@@ -64,7 +67,8 @@ To confirm it is active:
   ```
 - Server info (master realm, *Provider info*, or `GET /admin/serverinfo`) lists
   `bruteForceProtector` with two providers: `irc-brute-force` (order 100) and
-  `default-brute-force-detector` (order 0). Keycloak uses the one with the highest order.
+  `default-brute-force-detector` (order 0). Keycloak uses the one with the highest order. The
+  module's settings are listed there with their defaults.
 - Keycloak warns that the module uses an internal SPI. On 26.4.7 the warning appeared in the
   output of `bin/kc.sh build`, and at start under `start-dev` (which builds as it starts); a
   `start --optimized` after the build did not print it again. On 26.8.2 it appears at start under
@@ -282,6 +286,10 @@ is harmless without this module; it must be replace before the jar goes in.
   `irc-brute-force: could not record a failed login for user <id> from <source>` or
   `irc-brute-force: could not record a successful login for user <id> from <source>` at error
   level, and counts nothing for that attempt, as Keycloak's own protector does.
+- **When a record cannot be read.** If reading the counts fails at a login, the module does not
+  refuse that login (Keycloak then checks the password as usual) and logs
+  `irc-brute-force: could not read records for user <id> from <source>; not refusing` as a
+  warning. A store that cannot be read therefore means no brute-force limit until it can.
 - **Source locks** (one address across accounts) have no manual release. They end by themselves
   `source-window` after that address's first counted failure.
 - One known edge: an unlock that happens while a failed login for that user is being recorded may

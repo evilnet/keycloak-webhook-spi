@@ -1,5 +1,6 @@
 package io.github.evilnet.keycloak.bruteforce;
 
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import org.jboss.logging.Logger;
@@ -7,6 +8,8 @@ import org.keycloak.common.Version;
 import org.keycloak.Config;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
+import org.keycloak.provider.ProviderConfigProperty;
+import org.keycloak.provider.ProviderConfigurationBuilder;
 import org.keycloak.services.managers.BruteForceProtector;
 import org.keycloak.services.managers.BruteForceProtectorFactory;
 
@@ -18,15 +21,18 @@ public class IrcBruteForceProtectorFactory implements BruteForceProtectorFactory
     public static final String ID = "irc-brute-force";
 
     private static final Logger log = Logger.getLogger(IrcBruteForceProtectorFactory.class);
-    /** Keycloak's own bound for its map of logins in progress. */
     /** How long a login waits for an earlier one for the same slot to end before it is refused. */
     private static final long SLOT_WAIT_MILLIS = 5_000;
 
     /** How many clients' ignored address headers are remembered (client ids come from the realms). */
     private static final int MAX_LOGGED_CLIENTS = 1000;
 
-    /** How long a failure's write waits for another write for the same user or source; then it writes anyway. */
-    private static final long WRITE_WAIT_MILLIS = 30_000;
+    /**
+     * How long a failure's write waits for another write for the same user or source; then it writes
+     * anyway (the attempt has failed already: an inexact count is better than none). No longer than a
+     * login waits for a slot: the waiting request holds a database connection.
+     */
+    private static final long WRITE_WAIT_MILLIS = 5_000;
 
     private final SlotLocks slots = new SlotLocks();
     private final Set<String> warnedRealms = ConcurrentHashMap.newKeySet();
@@ -56,6 +62,16 @@ public class IrcBruteForceProtectorFactory implements BruteForceProtectorFactory
                 shared == null || shared.isBlank() ? "(none)" : shared.trim(), settings.poolFactor(),
                 settings.familiarTtlSeconds(), settings.sourceLimit(), settings.sourceWindowSeconds(),
                 settings.ipv6Prefix());
+    }
+
+    /** The settings, for the server info page, under the names an admin types ({@code pool-factor}). */
+    @Override
+    public List<ProviderConfigProperty> getConfigMetadata() {
+        ProviderConfigurationBuilder builder = ProviderConfigurationBuilder.create();
+        for (Settings.Described d : Settings.DESCRIBED) {
+            builder.property().name(Settings.kebab(d.name())).type(d.type()).helpText(d.help()).defaultValue(d.dflt()).add();
+        }
+        return builder.build();
     }
 
     @Override

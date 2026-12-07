@@ -79,4 +79,25 @@ class SettingsTest {
         assertEquals("ipv6-prefix", Settings.kebab("ipv6Prefix"));
         assertEquals("familiar-ttl", Settings.kebab("familiarTtl"));
     }
+
+    /**
+     * What the server info page lists is what {@link Settings#from} reads, each with its default,
+     * under the name an admin types (Keycloak's own providers list theirs that way).
+     */
+    @Test
+    void theFactoryListsEverySettingItReads() {
+        java.util.Set<String> asked = new java.util.TreeSet<>();
+        Settings.from(name -> {
+            asked.add(Settings.kebab(name));
+            return null;
+        });
+        java.util.Map<String, Object> listed = new java.util.TreeMap<>();
+        for (org.keycloak.provider.ProviderConfigProperty p : new IrcBruteForceProtectorFactory().getConfigMetadata()) {
+            listed.put(p.getName(), p.getDefaultValue());
+            assertTrue(p.getHelpText() != null && !p.getHelpText().isBlank(), p.getName());
+        }
+        assertEquals(asked, listed.keySet());
+        assertEquals("3", String.valueOf(listed.get("pool-factor")));
+        assertEquals("64", String.valueOf(listed.get("ipv6-prefix")));
+    }
 }

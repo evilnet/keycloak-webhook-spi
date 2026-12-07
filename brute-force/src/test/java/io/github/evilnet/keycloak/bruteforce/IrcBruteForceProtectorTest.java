@@ -186,6 +186,15 @@ class IrcBruteForceProtectorTest {
         assertTrue(logged.isEmpty(), () -> texts(logged).toString());
     }
 
+    /** Keycloak strips control characters from form values before it picks the grant; so must the relay test. */
+    @Test
+    void markedRelaysGrantTypeIsReadAsKeycloakReadsIt() {
+        Fixture f = new Fixture().request(TOKEN, "pass\u0000word\n", "203.0.113.9", "198.51.100.4")
+                .client(client("relay", false, "true"));
+        assertEquals(new Source(true, "203.0.113.9"), f.protector().source(f.session, f.realm, null));
+        assertTrue(logged.isEmpty(), () -> texts(logged).toString());
+    }
+
     // ------------------------------------------------------------------ when an outcome is written
 
     @Test
@@ -211,6 +220,37 @@ class IrcBruteForceProtectorTest {
         Fixture f = new Fixture().request(TOKEN, "password", null, "198.51.100.4").client(client("plain", false, null));
         f.protector().failedLogin(f.realm, f.user, null, null, null);
         f.end(false);
+        assertEquals(0, f.slots.size());
+    }
+
+    /** The count must not go with the request: it is written again, apart, once the rollback is done. */
+    @Test
+    void rolledBackRequestStillCountsItsFailure() {
+        Fixture f = new Fixture().request(TOKEN, "password", null, "198.51.100.4").client(client("plain", false, null));
+        f.protector().failedLogin(f.realm, f.user, null, null, null);
+        assertEquals(0, f.sessionsOpened);
+        f.end(false);
+        assertEquals(1, f.sessionsOpened, "a session of its own, after the rollback");
+        assertEquals(0, f.slots.size());
+    }
+
+    @Test
+    void committedRequestCountsItsFailureOnce() {
+        Fixture f = new Fixture().request(TOKEN, "password", null, "198.51.100.4").client(client("plain", false, null));
+        f.protector().failedLogin(f.realm, f.user, null, null, null);
+        f.end(true);
+        assertEquals(1, f.failureRecordsAdded);
+        assertEquals(0, f.sessionsOpened);
+    }
+
+    /** Nothing written in a request whose commit has begun would be kept: such a failure is written apart at once. */
+    @Test
+    void failureAfterTheCommitHasBegunIsWrittenApart() {
+        Fixture f = new Fixture().request(TOKEN, "password", null, "198.51.100.4").client(client("plain", false, null));
+        f.commitHasBegun = true;
+        f.protector().failedLogin(f.realm, f.user, null, null, null);
+        assertEquals(1, f.sessionsOpened);
+        assertEquals(0, f.failureRecordsAdded);
         assertEquals(0, f.slots.size());
     }
 
