@@ -45,20 +45,21 @@ versions (scram_sha256_*, x3_scram_*) from every user and prints how many users 
 the admin API refuses is reported on standard error by name and counted as failed; the run goes on.
 
 The admin token is renewed during the run (before it expires, or when a request answers 401), so a
-long run is not cut off by the master realm's short token lifespan.
+long run is not cut off by the master realm's short token lifespan.  A plain http:// URL is refused
+unless it points at this machine (--allow-http overrides that), and redirects are never followed.
 
 Exit status: 0 when everything is in place; 1 on any error (a refusal by the admin API, a flow
 without a password step, a jar's providers not loaded, a flow of a copy's name that is not a
 copy, a user --drop-legacy-scram-attributes could not change, a failed admin
 login, Keycloak unreachable or answering something that is not JSON), reported as one line on
-standard error; 2 when the admin password's environment variable is not set.
+standard error; 2 when the admin password's environment variable is not set or the URL is refused.
 """
 import argparse
 import os
 import sys
 import urllib.parse
 
-from kc_admin import Session
+from kc_admin import Session, plain_http_problem
 
 # (name, description) of each realm role the tool creates and grants to --service-client.
 ROLES = (
@@ -458,12 +459,18 @@ def main(argv=None):
     p.add_argument("--admin-user", required=True)
     p.add_argument("--admin-pass-env", required=True, help="name of the environment variable holding the admin password")
     p.add_argument("--service-client", help="client whose service account gets the roles")
+    p.add_argument("--allow-http", action="store_true",
+                   help="send the admin password over plain http to a host that is not this machine")
     p.add_argument("--show-flows", action="store_true",
                    help="print the realm's browser and direct-grant flows and every client's override, and stop; "
                         "changes nothing and needs neither jar")
     p.add_argument("--drop-legacy-scram-attributes", action="store_true",
                    help="remove the scram_sha256_* and x3_scram_* user attributes from every user")
     a = p.parse_args(argv)
+    problem = None if a.allow_http else plain_http_problem(a.url)
+    if problem:
+        print("error: %s" % problem, file=sys.stderr)
+        return 2
     password = os.environ.get(a.admin_pass_env)
     if password is None:
         print("environment variable %s is not set" % a.admin_pass_env, file=sys.stderr)

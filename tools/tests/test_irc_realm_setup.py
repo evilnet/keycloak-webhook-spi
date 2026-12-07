@@ -9,6 +9,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import irc_realm_setup  # noqa: E402
+import kc_admin  # noqa: E402
 from irc_realm_setup import drop_legacy_scram_attributes  # noqa: E402
 
 TOKEN_PATH = "/realms/master/protocol/openid-connect/token"
@@ -39,7 +40,7 @@ class FakeKeycloak:
         self.answer = answer or (lambda method, path, token: (200, {"ok": True}))
 
     def __call__(self, req):
-        path = req.full_url.split("http://kc.test", 1)[1]
+        path = req.full_url.split("https://kc.test", 1)[1]
         if path == TOKEN_PATH:
             self.logins += 1
             return _Response(200, {"access_token": "t%d" % self.logins, "expires_in": self.expires_in})
@@ -99,16 +100,16 @@ class DropLegacyAttributes(unittest.TestCase):
                 mock.patch.object(irc_realm_setup, "drop_legacy_scram_attributes", return_value=(3, 1)), \
                 mock.patch.dict(os.environ, {"KC_PW": "pw"}):
             self.assertEqual(irc_realm_setup.main(
-                ["--url", "http://kc.test", "--realm", "r", "--admin-user", "a", "--admin-pass-env", "KC_PW",
+                ["--url", "https://kc.test", "--realm", "r", "--admin-user", "a", "--admin-pass-env", "KC_PW",
                  "--drop-legacy-scram-attributes"]), 1)
 
 
 class ConnectionErrors(unittest.TestCase):
     def run_main(self, opener):
         err = io.StringIO()
-        with mock.patch.object(irc_realm_setup.urllib.request, "urlopen", opener), \
+        with mock.patch.object(kc_admin, "_default_opener", lambda: opener), \
                 mock.patch.dict(os.environ, {"KC_PW": "pw"}), contextlib.redirect_stderr(err):
-            status = irc_realm_setup.main(["--url", "http://kc.test", "--realm", "r", "--admin-user", "a",
+            status = irc_realm_setup.main(["--url", "https://kc.test", "--realm", "r", "--admin-user", "a",
                                            "--admin-pass-env", "KC_PW"])
         return status, err.getvalue()
 
@@ -135,12 +136,24 @@ def _serverinfo(**providers):
     return {"providers": {spi: {"providers": {name: {} for name in names}} for spi, names in providers.items()}}
 
 
+class PlainHttp(unittest.TestCase):
+    def test_plain_http_to_another_host_is_refused_before_the_password_is_sent(self):
+        err = io.StringIO()
+        with mock.patch.object(irc_realm_setup, "Session") as session, \
+                mock.patch.dict(os.environ, {"KC_PW": "pw"}), contextlib.redirect_stderr(err):
+            status = irc_realm_setup.main(["--url", "http://kc.example.org", "--realm", "r", "--admin-user", "a",
+                                           "--admin-pass-env", "KC_PW", "--show-flows"])
+        self.assertEqual(status, 2)
+        self.assertIn("in clear", err.getvalue())
+        self.assertFalse(session.called)
+
+
 class ProvidersPreflight(unittest.TestCase):
     def run_main(self, kc):
         err = io.StringIO()
-        with mock.patch.object(irc_realm_setup.urllib.request, "urlopen", kc), \
+        with mock.patch.object(kc_admin, "_default_opener", lambda: kc), \
                 mock.patch.dict(os.environ, {"KC_PW": "pw"}), contextlib.redirect_stderr(err):
-            status = irc_realm_setup.main(["--url", "http://kc.test", "--realm", "r", "--admin-user", "a",
+            status = irc_realm_setup.main(["--url", "https://kc.test", "--realm", "r", "--admin-user", "a",
                                            "--admin-pass-env", "KC_PW"])
         return status, err.getvalue()
 

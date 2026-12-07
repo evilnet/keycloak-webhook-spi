@@ -407,9 +407,9 @@ It prints one line per outcome with its count, never a hash:
 Exit status: 0 when no user failed, 1 when at least one did, 2 on a usage error or when
 the admin login or the connection fails (a connection lost part-way first prints the counts of
 what was done until then).  The admin password comes from the environment
-variable named by `--admin-pass-env`, never the command line.  The tool refuses a plain `http://`
+variable named by `--admin-pass-env`, never the command line.  Both tools refuse a plain `http://`
 URL unless it points at this machine (`localhost`, a loopback address), because the admin password
-and token would cross the network in clear; `--allow-http` overrides that.  It never follows a
+and token would cross the network in clear; `--allow-http` overrides that.  Neither follows a
 redirect.  Both tools log in again during a
 long run (before the admin token expires, or when a request answers 401), so a large file is
 not cut off by the master realm's token lifespan (60 s by default).
