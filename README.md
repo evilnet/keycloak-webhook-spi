@@ -792,6 +792,9 @@ a key.
 - **An admin** can load a key through the admin API as a credential
   (`{"type": "irc-ecdsa-pubkey", "credentialData": "{\"publicKey\": \"...\"}"}`, any accepted
   form); a value that is not accepted is answered 400 and leaves the user's key as it was.
+  Loading a key gives whoever holds its private half a login to the account.  Like a loaded SCRAM
+  verifier it goes through the user update, which needs the right to manage the user, not the
+  right to reset passwords (see "Who can load one" under "SCRAM verifier").
 
 Changing the password does not revoke the key: it stays valid across a password change until it
 is removed or replaced.
