@@ -518,8 +518,7 @@ which is no IRC account.  The response is sent with `Cache-Control: no-store`.
 `scram` is left out when the user has no SCRAM verifier, when the verifier no longer matches
 the user's current password, when the user has a second factor (see "Second factor" below), or
 while the account is locked (see "Lockout" below).
-`locked` is always present: whether the realm's brute-force detection has the account locked for
-the time being.
+`locked` is always present: whether the realm's brute-force detection has the account locked.
 `secondFactors` is always present: the kinds of second factor the user has in Keycloak, `otp`
 (a one-time code) and `webauthn` (a security key), `[]` when there is none.  The response carries the StoredKey and ServerKey by design; the
 endpoint never logs them.
@@ -727,7 +726,7 @@ alone, so the read endpoint asks the realm's brute-force protector, reports `loc
 no verifier while it is true.  `state` and `reasons` stay what they are: the account itself is in
 order, and logins by ECDSA key or certificate are not held back by a lock that wrong passwords
 caused.  With brute-force detection off in the realm, `locked` is always `false`.  A user
-disabled by Keycloak's permanent lockout is `disabled`, like any disabled user.
+disabled by Keycloak's permanent lockout is `locked` too, and `disabled` like any disabled user.
 
 What this does not do:
 

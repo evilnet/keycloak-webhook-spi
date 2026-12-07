@@ -73,13 +73,14 @@ public class IrcCredentialsResource {
         return RoleGate.reply(Response.Status.OK, body);
     }
 
-    /** Whether the realm's brute-force protector has the user locked for the time being; never, with detection off. */
+    /** Whether the realm's brute-force protector has the user locked, for a time or for good; never, with detection off. */
     private boolean locked(RealmModel realm, UserModel user) {
         if (!realm.isBruteForceProtected()) {
             return false;
         }
         BruteForceProtector protector = session.getProvider(BruteForceProtector.class);
-        return protector != null && protector.isTemporarilyDisabled(session, realm, user);
+        return protector != null && (protector.isTemporarilyDisabled(session, realm, user)
+                || protector.isPermanentlyLockedOut(session, realm, user));
     }
 
     private static Map<String, Object> scramBody(ScramVerifier v) {
