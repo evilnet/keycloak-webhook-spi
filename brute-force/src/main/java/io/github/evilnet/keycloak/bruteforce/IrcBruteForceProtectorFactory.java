@@ -25,12 +25,10 @@ public class IrcBruteForceProtectorFactory implements BruteForceProtectorFactory
     /** How many clients' ignored address headers are remembered (client ids come from the realms). */
     private static final int MAX_LOGGED_CLIENTS = 1000;
 
-    /** Stripes per lock family: enough that unrelated users and sources rarely share one. */
-    private static final int LOCK_STRIPES = 256;
+    /** How long a failure's write waits for another write for the same user or source; then it writes anyway. */
+    private static final long WRITE_WAIT_MILLIS = 30_000;
 
     private final SlotLocks slots = new SlotLocks();
-    private final KeyLocks userLocks = new KeyLocks(LOCK_STRIPES);
-    private final KeyLocks sourceLocks = new KeyLocks(LOCK_STRIPES);
     private final Set<String> warnedRealms = ConcurrentHashMap.newKeySet();
     /** Clients whose ignored address header has been logged at debug level; bounded, then it stops adding. */
     private final LogOnce ignoredHeaders = new LogOnce(MAX_LOGGED_CLIENTS);
@@ -50,7 +48,7 @@ public class IrcBruteForceProtectorFactory implements BruteForceProtectorFactory
         KeycloakFit.require(Version.VERSION, KeycloakFit.problems());
         // A bad value throws here, which stops Keycloak's start with the setting named.
         Settings settings = Settings.from(config::get);
-        node = new IrcBruteForceProtector.Node(settings, slots, SLOT_WAIT_MILLIS, userLocks, sourceLocks, warnedRealms,
+        node = new IrcBruteForceProtector.Node(settings, slots, SLOT_WAIT_MILLIS, WRITE_WAIT_MILLIS, warnedRealms,
                 ignoredHeaders, unmarkedRelays);
         String shared = config.get("sharedAddresses");
         log.infof("irc-brute-force: settings shared-addresses=%s pool-factor=%d familiar-ttl=%d source-limit=%d "

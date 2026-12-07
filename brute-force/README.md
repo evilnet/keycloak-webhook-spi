@@ -19,6 +19,10 @@ What it does not do:
 - It never disables an account. A lock is always temporary.
 - Permanent lockout is not applied, even when the realm asks for it, and neither is the realm's
   second-factor failure limit (see [Realm settings](#realm-settings)).
+- It does not protect an owner who has no familiar place. A login from a listed shared address
+  or with no known address never becomes familiar (see [Shared addresses](#shared-addresses)), so
+  for such an owner there is only the count of all strangers per account: whoever keeps guessing
+  that account's password keeps it locked for them, as Keycloak's own protector would.
 - A login from a marked relay without an address (an older X3 or ircd, or one that has no
   address to send) is counted per account only, never under the relay's own address. A relay
   client that is not marked is another matter: see [Relay clients](#relay-clients).
@@ -86,13 +90,14 @@ Right after install:
   [Logins at the same moment](#logins-at-the-same-moment)): in a mass reconnect they wait for
   each other.
 
-The same holds after a restart of a single-node Keycloak (see [Clusters](#clusters)), except that
-such a restart leaves no old records behind.
+Much the same holds after a restart of a single-node Keycloak: see [Clusters](#clusters) for
+what such a restart keeps and what it forgets.
 
 To remove it:
 
 1. Delete the jar, run `bin/kc.sh build` if you use `--optimized`, and restart. Keycloak's own
-   protector is back.
+   protector is back. To switch back without removing the jar, start (or build, with
+   `--optimized`) with `--spi-brute-force-protector--provider=default-brute-force-detector`.
 2. Right away, unlock all users in every realm with Brute Force Detection on: in the admin
    console, *Users*, the ⋮ menu in the toolbar, *Unlock all users*; or
    `DELETE /admin/realms/<realm>/attack-detection/brute-force/users`. The module's count of all
@@ -224,6 +229,11 @@ arrive as that one address. A stranger there sits at the owner's familiar addres
 address's count would collect everyone's typos. List those ranges in `shared-addresses`. A login
 from a listed address counts as "address unknown": per account only, at the higher limit, with no
 per-address count and no familiar mark.
+
+The price is that an owner who only ever logs in from listed addresses has no familiar place:
+a stranger guessing at their account locks them out with it, for as long as the guessing goes
+on. So list a range only when many people really share it. A client that can send the end
+user's own address (a relay, see [Relay clients](#relay-clients)) needs no entry here.
 
 X3 has a matching list, `keycloak_fail_shared_sources` in its config, so that X3's own
 per-address limit skips the same addresses. The two lists are kept the same by hand.
@@ -417,9 +427,19 @@ A worked example: `--interface 26.4.7` against the baseline taken from 26.8.2 (2
 
 ## Clusters
 
-The module keeps its counts in Keycloak's clustered caches (the per-account record, and
-Keycloak's single-use object store), so every node sees them. The same-moment guard and the
-locks that keep two updates of one count apart are per node, as Keycloak's own guard is. Two
-nodes updating the same count at the same moment can lose one of the two updates, so across
-nodes a limit can be passed by a few attempts. On a single node, a restart forgets every count
-and every familiar address (owners count as strangers until their next successful login).
+The module keeps its counts where Keycloak keeps its own: the per-account record, and
+Keycloak's single-use object store, so every node sees them. A failed login is counted in the
+login's own request and committed with it, as Keycloak's protector does since 26.8. A successful
+login is noted (its address becomes familiar, the count for that address ends) only once its
+request has committed, so a login that fails at a later step leaves no familiar mark. The
+same-moment guard and the locks that keep two updates of one count apart are per node, as
+Keycloak's own guard is. Two nodes updating the same count at the same moment can lose one of
+the two updates, so across nodes a limit can be passed by a few attempts.
+
+What a restart forgets depends on where Keycloak keeps each record. With persistent login
+failures (the default since 26.8) the per-account record, which holds the count of all
+strangers, is a database row and outlives a restart; the single-use object store, which holds
+the per-address counts, the familiar addresses and that count's clock, does not on a single
+node (from Keycloak's source; not tried). So after such a restart an account's lock for all
+strangers can still be on while every owner counts as a stranger until their next successful
+login: unlock all users after a restart if that matters to you.

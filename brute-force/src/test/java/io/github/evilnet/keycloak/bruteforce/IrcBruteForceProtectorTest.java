@@ -30,9 +30,12 @@ import org.keycloak.http.HttpRequest;
 import org.keycloak.models.ClientModel;
 import org.keycloak.models.KeycloakContext;
 import org.keycloak.models.KeycloakSession;
+import org.keycloak.models.KeycloakTransaction;
+import org.keycloak.models.KeycloakTransactionManager;
 import org.keycloak.models.KeycloakUriInfo;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.SingleUseObjectProvider;
+import org.keycloak.models.UserLoginFailureModel;
 import org.keycloak.models.UserLoginFailureProvider;
 import org.keycloak.models.UserModel;
 import org.keycloak.urls.HostnameProvider;
@@ -183,6 +186,88 @@ class IrcBruteForceProtectorTest {
         assertTrue(logged.isEmpty(), () -> texts(logged).toString());
     }
 
+    // ------------------------------------------------------------------ when an outcome is written
+
+    @Test
+    void failureIsWrittenInTheRequestsOwnSession() {
+        Fixture f = new Fixture().request(TOKEN, "password", null, "198.51.100.4").client(client("plain", false, null));
+        f.protector().failedLogin(f.realm, f.user, null, null, null);
+        assertEquals(1, f.failureRecordsAdded, "the per-account record is written through the request's session");
+        assertEquals(0, f.sessionsOpened, "no second session, so no second database connection");
+        assertTrue(logged.isEmpty(), () -> texts(logged).toString());
+    }
+
+    @Test
+    void failuresWriteLocksAreKeptUntilTheRequestEnds() {
+        Fixture f = new Fixture().request(TOKEN, "password", null, "198.51.100.4").client(client("plain", false, null));
+        f.protector().failedLogin(f.realm, f.user, null, null, null);
+        assertEquals(2, f.slots.size(), "the account's and the address's write locks");
+        f.end(true);
+        assertEquals(0, f.slots.size());
+    }
+
+    @Test
+    void failuresWriteLocksAreGivenBackWhenTheRequestRollsBack() {
+        Fixture f = new Fixture().request(TOKEN, "password", null, "198.51.100.4").client(client("plain", false, null));
+        f.protector().failedLogin(f.realm, f.user, null, null, null);
+        f.end(false);
+        assertEquals(0, f.slots.size());
+    }
+
+    @Test
+    void failureIsRecordedEvenWhenTheWriteLockIsBusy() {
+        Fixture f = new Fixture().request(TOKEN, "password", null, "198.51.100.4").client(client("plain", false, null));
+        Fixture other = new Fixture().request(TOKEN, "password", null, "203.0.113.77").client(client("plain", false, null));
+        other.slots = f.slots;
+        other.protector().failedLogin(other.realm, other.user, null, null, null);   // holds the account's write lock
+        f.protector().failedLogin(f.realm, f.user, null, null, null);
+        assertEquals(1, f.failureRecordsAdded);
+        assertEquals(1, warnings().size(), () -> texts(logged).toString());
+        assertTrue(text(warnings().get(0)).contains("without the write lock"), text(warnings().get(0)));
+        f.end(true);
+        other.end(true);
+        assertEquals(0, f.slots.size());
+    }
+
+    @Test
+    void successIsRecordedOnlyOnceTheRequestHasCommitted() {
+        Fixture f = new Fixture().request(TOKEN, "password", null, "198.51.100.4").client(client("plain", false, null));
+        f.protector().successfulLogin(f.realm, f.user, null, null, Set.of("password"));
+        assertEquals(0, f.sessionsOpened, "nothing is written while the request can still fail");
+        f.end(true);
+        assertEquals(1, f.sessionsOpened);
+        assertEquals(0, f.slots.size());
+    }
+
+    @Test
+    void rolledBackRequestRecordsNoSuccess() {
+        Fixture f = new Fixture().request(TOKEN, "password", null, "198.51.100.4").client(client("plain", false, null));
+        f.protector().successfulLogin(f.realm, f.user, null, null, Set.of("password"));
+        f.end(false);
+        assertEquals(0, f.sessionsOpened);
+    }
+
+    @Test
+    void successAfterTheCommitHasBegunIsRecordedAtOnce() {
+        Fixture f = new Fixture().request(TOKEN, "password", null, "198.51.100.4").client(client("plain", false, null));
+        f.commitHasBegun = true;
+        f.protector().successfulLogin(f.realm, f.user, null, null, Set.of("password"));
+        assertEquals(1, f.sessionsOpened);
+    }
+
+    @Test
+    void successDoesNotWaitForAWriteLockItsOwnRequestHolds() {
+        Fixture f = new Fixture().request(TOKEN, "password", null, "198.51.100.4").client(client("plain", false, null));
+        IrcBruteForceProtector p = f.protector(10, 60_000);
+        f.commitHasBegun = false;
+        p.failedLogin(f.realm, f.user, null, null, null);
+        f.commitHasBegun = true;   // the success is then recorded at once, with the failure's locks still held
+        long before = System.nanoTime();
+        p.successfulLogin(f.realm, f.user, null, null, Set.of("password"));
+        assertTrue(System.nanoTime() - before < 10_000_000_000L, "waited for its own request's lock");
+        assertEquals(1, f.sessionsOpened);
+    }
+
     // ------------------------------------------------------------------ helpers
 
     private List<LogRecord> warnings() {
@@ -219,17 +304,49 @@ class IrcBruteForceProtectorTest {
                 "isBruteForceProtected", a -> true));
         final UserModel user = fake(UserModel.class, Map.of("getId", a -> "u1"));
         ClientModel client;
+        SlotLocks slots = new SlotLocks();
+        /** What the request has enlisted to run after its transaction; {@link #end} runs it. */
+        final List<KeycloakTransaction> afterCompletion = new ArrayList<>();
+        final Map<String, Object> attributes = new HashMap<>();
+        /** Keycloak 26.7 and later refuse to enlist once a commit has begun. */
+        boolean commitHasBegun;
+        /** Per-account records added through this session. */
+        int failureRecordsAdded;
+        /** Times the session factory was asked for, which is how a second session starts. */
+        int sessionsOpened;
 
         Fixture() {
             KeycloakContext ctx = fake(KeycloakContext.class, context);
             HostnameProvider hostnames = fake(HostnameProvider.class, Map.of());
-            UserLoginFailureProvider failures = fake(UserLoginFailureProvider.class, Map.of());
+            UserLoginFailureModel record = fake(UserLoginFailureModel.class, Map.of());
+            UserLoginFailureProvider failures = fake(UserLoginFailureProvider.class, Map.of(
+                    "addUserLoginFailure", a -> {
+                        failureRecordsAdded++;
+                        return record;
+                    }));
+            KeycloakTransactionManager transactions = fake(KeycloakTransactionManager.class, Map.of(
+                    "enlistAfterCompletion", a -> {
+                        if (commitHasBegun) {
+                            throw new IllegalStateException("Transaction already completed");
+                        }
+                        KeycloakTransaction tx = (KeycloakTransaction) a[0];
+                        tx.begin();   // as Keycloak's manager does for a transaction enlisted while it is active
+                        afterCompletion.add(tx);
+                        return null;
+                    }));
             SingleUseObjectProvider objects = fake(SingleUseObjectProvider.class, Map.of());
             Map<String, Function<Object[], Object>> s = new HashMap<>();
             s.put("getContext", a -> ctx);
             s.put("getProvider", a -> a[0] == HostnameProvider.class ? hostnames : null);
             s.put("loginFailures", a -> failures);
             s.put("singleUseObjects", a -> objects);
+            s.put("getTransactionManager", a -> transactions);
+            s.put("getAttribute", a -> attributes.get((String) a[0]));
+            s.put("setAttribute", a -> attributes.put((String) a[0], a[1]));
+            s.put("getKeycloakSessionFactory", a -> {
+                sessionsOpened++;
+                throw new IllegalStateException("no second session in this test");
+            });
             session = fake(KeycloakSession.class, s);
             context.put("getClient", a -> client);
         }
@@ -283,9 +400,25 @@ class IrcBruteForceProtectorTest {
 
         /** {@code debugRoom}: how many clients' debug lines are remembered. */
         IrcBruteForceProtector protector(int debugRoom) {
+            return protector(debugRoom, 50);
+        }
+
+        IrcBruteForceProtector protector(int debugRoom, long writeWaitMillis) {
             return new IrcBruteForceProtector(session, new IrcBruteForceProtector.Node(Settings.from(k -> null),
-                    new SlotLocks(), 50, new KeyLocks(4), new KeyLocks(4), ConcurrentHashMap.newKeySet(),
+                    slots, 50, writeWaitMillis, ConcurrentHashMap.newKeySet(),
                     new LogOnce(debugRoom), new LogOnce(10)));
+        }
+
+        /** The request's transaction ends: what was enlisted to run after it runs, in order. */
+        void end(boolean commit) {
+            for (KeycloakTransaction tx : afterCompletion) {
+                if (commit) {
+                    tx.commit();
+                } else {
+                    tx.rollback();
+                }
+            }
+            afterCompletion.clear();
         }
     }
 

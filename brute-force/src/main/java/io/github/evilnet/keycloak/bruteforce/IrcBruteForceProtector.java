@@ -13,7 +13,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.locks.Lock;
 import org.jboss.logging.Logger;
 import org.keycloak.common.ClientConnection;
 import org.keycloak.common.util.Time;
@@ -44,8 +43,10 @@ final class IrcBruteForceProtector implements BruteForceProtector {
     static final String RECORD_DETAIL = "irc_bf_record";
 
     /**
-     * Node-wide state. {@code userLocks} (by realm and user) and {@code sourceLocks} (by realm and
-     * source) serialise each record's read-modify-write on this node; always user first, then source.
+     * Node-wide state. {@code slots} holds both the slots a check takes (one attempt at a time per
+     * slot, a second one waits up to {@code slotWaitMillis}) and the write locks, by realm and user and
+     * by realm and source, that serialise each record's read-modify-write on this node until the
+     * writing request ends (a writer waits up to {@code writeWaitMillis}, then writes anyway).
      * {@code warnedRealms} remembers which once-per-realm warnings have been logged (keyed by the
      * realm's id for Permanent Lockout, {@code second-factor/} and the id for the second-factor limit).
      * {@code ignoredHeaders} remembers which clients' ignored address headers have been logged at
@@ -53,11 +54,13 @@ final class IrcBruteForceProtector implements BruteForceProtector {
      * logged for (both keyed by the realm's id and the client id). Two sets, so debug lines never use
      * up the warning's room.
      */
-    record Node(Settings settings, SlotLocks slots, long slotWaitMillis, KeyLocks userLocks, KeyLocks sourceLocks,
+    record Node(Settings settings, SlotLocks slots, long slotWaitMillis, long writeWaitMillis,
             Set<String> warnedRealms, LogOnce ignoredHeaders, LogOnce unmarkedRelays) {
     }
 
     private static final Logger log = Logger.getLogger(IrcBruteForceProtector.class);
+    /** Prefix of the write locks' names in {@link SlotLocks}, apart from the slots a check takes. */
+    private static final String WRITE = "write:";
 
     private final KeycloakSession session;
     private final Node node;
@@ -89,28 +92,39 @@ final class IrcBruteForceProtector implements BruteForceProtector {
         long now = Time.currentTimeMillis();
         String realmId = realm.getId();
         String userId = user.getId();
-        Lock userLock = node.userLocks().of(Records.indexKey(realmId, userId));
-        Lock sourceLock = src.known() && settings.sourceLimit() > 0
-                ? node.sourceLocks().of(Records.sourceKey(realmId, src)) : null;
-        userLock.lock();
+        // Written in the request's own session, as Keycloak's protector writes since 26.8: a second
+        // session would need a second database connection while this one is held, and under a flood
+        // the pool runs dry, the write fails and the attempt goes uncounted. The count is committed
+        // with the request; the write locks are kept until then, so the next writer for this user or
+        // this source reads what this one wrote.
+        List<String> writeKeys = new ArrayList<>(2);
+        writeKeys.add(WRITE + Records.indexKey(realmId, userId));
+        if (src.known() && settings.sourceLimit() > 0) {
+            writeKeys.add(WRITE + Records.sourceKey(realmId, src));
+        }
+        holdForWriting(writeKeys, userId, src);
         try {
-            if (sourceLock != null) {
-                sourceLock.lock();
-            }
-            try {
-                // Its own transaction, committed before this returns and before the locks are
-                // released: the next holder, and a waiting attempt, see the count.
-                KeycloakModelUtils.runJobInTransaction(session.getKeycloakSessionFactory(), session.getContext(),
-                        s -> recordFailure(s, s.realms().getRealm(realmId), userId, src, now));
-            } finally {
-                if (sourceLock != null) {
-                    sourceLock.unlock();
-                }
-            }
+            recordFailure(session, realm, userId, src, now);
         } catch (RuntimeException e) {
             log.errorf(e, "irc-brute-force: could not record a failed login for user %s from %s", userId, src.key());
-        } finally {
-            userLock.unlock();
+        }
+    }
+
+    /**
+     * Takes the write locks this request does not hold yet and keeps them until the request ends. A
+     * lock that cannot be had in time, or cannot be kept, is not waited for further: the failure is
+     * recorded all the same, since an inexact count is better than none.
+     */
+    private void holdForWriting(List<String> writeKeys, String userId, Source src) {
+        Set<String> already = RequestSlots.heldBy(session);
+        List<String> missing = writeKeys.stream().filter(key -> !already.contains(key)).toList();
+        if (missing.isEmpty()) {
+            return;
+        }
+        SlotLocks.Held taken = node.slots().acquire(missing, node.writeWaitMillis());
+        if (taken == null || !RequestSlots.hold(session, node.slots(), taken)) {
+            log.warnf("irc-brute-force: recording for user %s from %s without the write lock (%s)", userId, src.key(),
+                    taken == null ? "waited too long for it" : "it could not be kept until the request ends");
         }
     }
 
@@ -191,12 +205,35 @@ final class IrcBruteForceProtector implements BruteForceProtector {
         }
         String realmId = realm.getId();
         String userId = user.getId();
-        Lock userLock = node.userLocks().of(Records.indexKey(realmId, userId));
-        userLock.lock();
+        // What a successful login teaches (the address is familiar, its pair count is over) is written
+        // once the request has committed, not before: a login that fails after this point, or whose
+        // commit fails, must leave no familiar mark. It runs in a transaction of its own after the
+        // commit; a rolled-back request records nothing.
+        Runnable record = () -> recordSuccess(realmId, userId, src);
+        try {
+            session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {
+                @Override
+                protected void commitImpl() {
+                    record.run();
+                }
+
+                @Override
+                protected void rollbackImpl() {
+                }
+            });
+        } catch (RuntimeException e) {
+            record.run();   // a commit has begun: the request is as complete as it will get
+        }
+    }
+
+    private void recordSuccess(String realmId, String userId, Source src) {
+        String writeKey = WRITE + Records.indexKey(realmId, userId);
+        // Not waited for when this request holds it already (a failure it recorded earlier).
+        SlotLocks.Held lock = RequestSlots.heldBy(session).contains(writeKey) ? null
+                : node.slots().acquire(List.of(writeKey), node.writeWaitMillis());
         try {
             KeycloakModelUtils.runJobInTransaction(session.getKeycloakSessionFactory(), session.getContext(), s -> {
                 RecordStore store = new RecordStore(s, s.realms().getRealm(realmId));
-                // Pool and source records stay: the owner's success forgives no stranger.
                 store.removePair(userId, src);
                 if (settings.familiarTtlSeconds() > 0) {
                     store.putFamiliar(userId, src, settings.familiarTtlSeconds());
@@ -205,7 +242,9 @@ final class IrcBruteForceProtector implements BruteForceProtector {
         } catch (RuntimeException e) {
             log.errorf(e, "irc-brute-force: could not record a successful login for user %s from %s", userId, src.key());
         } finally {
-            userLock.unlock();
+            if (lock != null) {
+                node.slots().release(lock);
+            }
         }
     }
 
