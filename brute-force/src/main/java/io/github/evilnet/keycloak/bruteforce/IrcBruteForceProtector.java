@@ -62,11 +62,6 @@ final class IrcBruteForceProtector implements BruteForceProtector {
     private final KeycloakSession session;
     private final Node node;
     private final Settings settings;
-    /** The slots this request holds, and whether their release at the end of the request is arranged. */
-    private final List<SlotLocks.Held> held = new ArrayList<>();
-    private final Set<String> heldKeys = new HashSet<>();
-    private boolean releaseEnlisted;
-
     IrcBruteForceProtector(KeycloakSession session, Node node) {
         this.session = session;
         this.node = node;
@@ -243,7 +238,8 @@ final class IrcBruteForceProtector implements BruteForceProtector {
         // The slots first, then the records: whoever held them has committed its count by now.
         // A slot this request already holds (an earlier check) is not taken again.
         List<String> keys = Rules.slotKeys(realm.getId(), userId, src, familiar, settings.sourceLimit());
-        List<String> missing = keys.stream().filter(key -> !heldKeys.contains(key)).toList();
+        Set<String> already = RequestSlots.heldBy(session);
+        List<String> missing = keys.stream().filter(key -> !already.contains(key)).toList();
         SlotLocks.Held taken = null;
         if (!missing.isEmpty()) {
             taken = node.slots().acquire(missing, node.slotWaitMillis());
@@ -251,8 +247,10 @@ final class IrcBruteForceProtector implements BruteForceProtector {
                 logRefusal(ctx, userId, src, "in-flight"); // waited its turn in vain: nothing counted, nothing held
                 return true;
             }
-            if (!holdUntilTheRequestEnds(taken, userId, src)) {
-                taken = null;   // could not be held: read the records without it
+            if (!RequestSlots.hold(session, node.slots(), taken)) {
+                log.warnf("irc-brute-force: could not hold the login slot for user %s from %s; checking without it",
+                        userId, src.key());
+                taken = null;   // given back: read the records without it
             }
         }
 
@@ -278,57 +276,12 @@ final class IrcBruteForceProtector implements BruteForceProtector {
             // authenticator reports a refused attempt as a failure, and that failure is counted.
             // Only what this check took: a slot an earlier check of this request took is still needed.
             if (taken != null) {
-                heldKeys.removeAll(taken.keys());
-                held.remove(taken);
-                node.slots().release(taken);
+                RequestSlots.giveBack(session, node.slots(), taken);
             }
             logRefusal(ctx, userId, src, refused.name().toLowerCase(Locale.ROOT));
             return true;
         }
         return false;
-    }
-
-    /**
-     * Keeps the slots until the request's transaction ends, whichever way. False, with the slots given
-     * back, when they cannot be kept: Keycloak refuses to enlist once a commit has begun, and a slot
-     * that nothing would release would block the account's next logins.
-     */
-    private boolean holdUntilTheRequestEnds(SlotLocks.Held taken, String userId, Source src) {
-        try {
-            if (!releaseEnlisted) {
-                session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {
-                    @Override
-                    protected void commitImpl() {
-                        releaseSlots();
-                    }
-
-                    @Override
-                    protected void rollbackImpl() {
-                        releaseSlots();
-                    }
-                });
-                releaseEnlisted = true;
-            }
-            held.add(taken);
-            heldKeys.addAll(taken.keys());
-            return true;
-        } catch (RuntimeException | Error e) {
-            node.slots().release(taken);
-            log.warnf("irc-brute-force: could not hold the login slot for user %s from %s (%s); checking without it",
-                    userId, src.key(), e.getClass().getName());
-            if (e instanceof Error && !(e instanceof LinkageError)) {
-                throw (Error) e;
-            }
-            return false;
-        }
-    }
-
-    private void releaseSlots() {
-        for (SlotLocks.Held h : held) {
-            node.slots().release(h);
-        }
-        held.clear();
-        heldKeys.clear();
     }
 
     /** No authentication session: the admin REST API sees pair locks too; anyone else the pool only. */

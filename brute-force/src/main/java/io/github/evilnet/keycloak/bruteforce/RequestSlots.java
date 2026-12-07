@@ -1,0 +1,82 @@
+package io.github.evilnet.keycloak.bruteforce;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
+import org.keycloak.models.AbstractKeycloakTransaction;
+import org.keycloak.models.KeycloakSession;
+
+/**
+ * The slots a request holds, kept on the session its check runs in until that session's
+ * transaction ends, whichever way.
+ */
+final class RequestSlots {
+
+    private static final String ATTRIBUTE = RequestSlots.class.getName();
+
+    private static final class Holding {
+        final List<SlotLocks.Held> held = new ArrayList<>();
+        final Set<String> keys = new HashSet<>();
+    }
+
+    private RequestSlots() {
+    }
+
+    /** The slots this session's request holds. */
+    static Set<String> heldBy(KeycloakSession session) {
+        Holding holding = (Holding) session.getAttribute(ATTRIBUTE);
+        return holding == null ? Set.of() : Set.copyOf(holding.keys);
+    }
+
+    /**
+     * Keeps the slots until the session's transaction ends. False, with the slots given back, when
+     * they cannot be kept: Keycloak refuses to enlist once a commit has begun, and a slot that
+     * nothing would release would block the next logins for it.
+     */
+    static boolean hold(KeycloakSession session, SlotLocks locks, SlotLocks.Held taken) {
+        try {
+            Holding holding = (Holding) session.getAttribute(ATTRIBUTE);
+            if (holding == null) {
+                Holding fresh = new Holding();
+                session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {
+                    @Override
+                    protected void commitImpl() {
+                        releaseAll(locks, fresh);
+                    }
+
+                    @Override
+                    protected void rollbackImpl() {
+                        releaseAll(locks, fresh);
+                    }
+                });
+                session.setAttribute(ATTRIBUTE, fresh);
+                holding = fresh;
+            }
+            holding.held.add(taken);
+            holding.keys.addAll(taken.keys());
+            return true;
+        } catch (RuntimeException | LinkageError e) {
+            locks.release(taken);
+            return false;
+        }
+    }
+
+    /** Gives back what one check took, leaving what earlier checks of the request hold. */
+    static void giveBack(KeycloakSession session, SlotLocks locks, SlotLocks.Held taken) {
+        Holding holding = (Holding) session.getAttribute(ATTRIBUTE);
+        if (holding != null) {
+            holding.held.remove(taken);
+            holding.keys.removeAll(taken.keys());
+        }
+        locks.release(taken);
+    }
+
+    private static void releaseAll(SlotLocks locks, Holding holding) {
+        for (SlotLocks.Held held : holding.held) {
+            locks.release(held);
+        }
+        holding.held.clear();
+        holding.keys.clear();
+    }
+}

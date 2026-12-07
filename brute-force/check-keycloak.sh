@@ -22,6 +22,8 @@
 # Everything either layer creates is named ircbf-check-<random>-... and removed on exit; nothing
 # publishes a host port; Maven and javap run as the calling user.
 set -u -o pipefail
+# In a pipeline, match with `grep -c ... >/dev/null`, never `grep -q`: -q exits at the first match, the
+# writer of a large input then dies of SIGPIPE, and pipefail turns a match into a failure.
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 MAVEN_IMAGE=maven:3.9-eclipse-temurin-21
@@ -258,11 +260,11 @@ check_provider_active() {
         return
     fi
     log=$(docker logs "$KC" 2>&1)
-    if ! printf '%s\n' "$log" | grep -q 'Set default provider for bruteForceProtector to irc-brute-force'; then
+    if ! printf '%s\n' "$log" | grep -c -- 'Set default provider for bruteForceProtector to irc-brute-force' >/dev/null; then
         fail $name "expected Keycloak to log 'Set default provider for bruteForceProtector to irc-brute-force'; it did not"
         return
     fi
-    if ! printf '%s\n' "$log" | grep 'irc-brute-force: settings' | grep -q 'shared-addresses=192.0.2.0/24 .*source-limit=8 '; then
+    if ! printf '%s\n' "$log" | grep 'irc-brute-force: settings' | grep -c -- 'shared-addresses=192.0.2.0/24 .*source-limit=8 ' >/dev/null; then
         fail $name "expected the provider's settings line with shared-addresses=192.0.2.0/24 and source-limit=8, got: $(printf '%s\n' "$log" | grep 'irc-brute-force: settings' || echo none)"
         return
     fi
@@ -322,7 +324,7 @@ check_nonrelay_header_ignored() {
     # unmarked-relay-warns).
     local log
     log=$(docker logs "$KC" 2>&1)
-    if printf '%s\n' "$log" | grep -q '203\.0\.113\.9\b'; then
+    if printf '%s\n' "$log" | grep -c -- '203\.0\.113\.9\b' >/dev/null; then
         fail $name "the header's value 203.0.113.9 appears in the Keycloak log: $(printf '%s\n' "$log" | grep '203\.0\.113\.9\b' | head -1)"; return
     fi
     pass $name
@@ -351,7 +353,7 @@ check_unmarked_relay_warns() {
     lines=$(printf '%s\n' "$log" | grep -E ' DEBUG +\[io\.github\.evilnet\.keycloak\.bruteforce\.' \
         | grep -cF 'ignored the X-IRC-Client-Address header from client web ')
     [ "$lines" = 1 ] || { fail $name "expected the public client's ignored header logged once at debug level, found $lines lines"; return; }
-    if printf '%s\n' "$log" | grep -qE '203\.0\.113\.1[12]\b'; then
+    if printf '%s\n' "$log" | grep -cE -- '203\.0\.113\.1[12]\b' >/dev/null; then
         fail $name "a header's value appears in the Keycloak log: $(printf '%s\n' "$log" | grep -E '203\.0\.113\.1[12]\b' | head -1)"; return
     fi
     pass $name
@@ -434,7 +436,7 @@ check_browser_flow_header_ignored() {
             -H "X-IRC-Client-Address: 198.51.100.48" \
             --data-urlencode username=third --data-urlencode password=wrong-password "$action")
     done
-    printf '%s' "$page" | grep -q 'action="' || { fail $name "the third wrong post did not return the login form"; return; }
+    printf '%s' "$page" | grep -c -- 'action="' >/dev/null || { fail $name "the third wrong post did not return the login form"; return; }
     code=$(login "$r" relay third right-password 198.51.100.48)
     [ "$code" = 200 ] || { fail $name "expected the relay password grant with header 198.51.100.48 to log in (browser failures not counted under that address), got $code"; return; }
     failures=$(status "$id" numFailures)
@@ -619,7 +621,7 @@ check_event_carries_source() {
     done
     events=$(admin_get "/admin/realms/$REALM/events?type=USER_DISABLED_BY_TEMPORARY_LOCKOUT&max=1000" | json_array_objects)
     printf '%s\n' "$events" | grep -F '"ipAddress":"203.0.113.30"' | grep -F "\"userId\":\"$id\"" \
-        | grep -qF '"irc_bf_record":"pair"' \
+        | grep -cF -- '"irc_bf_record":"pair"' >/dev/null \
         || { fail $name "expected a USER_DISABLED_BY_TEMPORARY_LOCKOUT event for owner with ipAddress 203.0.113.30 and details.irc_bf_record pair, got: $(printf '%s\n' "$events" | grep -F 203.0.113.30 || echo none for that address)"; return; }
     pass $name
 }
@@ -1035,14 +1037,14 @@ interface_facts() {
     process=$(printf '%s\n' "$calls" | first_line 'OAuth2GrantType.process:')
     if [ -z "$check" ] || [ -z "$process" ] || [ "$check" -ge "$process" ]; then
         fail "interface TokenEndpoint.processGrantRequest" "expected checkClient() before OAuth2GrantType.process() (client authentication before the grant); calls in that version: $(echo $calls)"
-    elif ! method_calls org.keycloak.protocol.oidc.endpoints.TokenEndpoint checkClient | grep -qF 'AuthorizeClientUtil.authorizeClient:'; then
+    elif ! method_calls org.keycloak.protocol.oidc.endpoints.TokenEndpoint checkClient | grep -cF -- 'AuthorizeClientUtil.authorizeClient:' >/dev/null; then
         fail "interface TokenEndpoint.checkClient" "expected it to call AuthorizeClientUtil.authorizeClient (client authentication); it does not in that version"
     fi
     # 2. The console's unlock removes the per-user record itself, without asking the provider: the
     #    provider reads "record gone" as "an admin cleared this user" and drops the pair locks.
     calls=$(method_calls org.keycloak.services.resources.admin.AttackDetectionResource clearBruteForceForUser)
-    if ! printf '%s\n' "$calls" | grep -qF 'UserLoginFailureProvider.removeUserLoginFailure:' \
-            || printf '%s\n' "$calls" | grep -qF 'BruteForceProtector'; then
+    if ! printf '%s\n' "$calls" | grep -cF -- 'UserLoginFailureProvider.removeUserLoginFailure:' >/dev/null \
+            || printf '%s\n' "$calls" | grep -cF -- 'BruteForceProtector' >/dev/null; then
         fail "interface AttackDetectionResource.clearBruteForceForUser" "expected the unlock to call UserLoginFailureProvider.removeUserLoginFailure directly and nothing on BruteForceProtector; calls in that version: $(echo $calls)"
     fi
 }
