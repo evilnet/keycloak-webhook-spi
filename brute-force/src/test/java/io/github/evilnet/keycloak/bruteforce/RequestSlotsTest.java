@@ -174,4 +174,26 @@ class RequestSlotsTest {
         assertFalse(RequestSlots.onRollback(request.session, () -> { }));
         assertEquals(0, request.afterCompletion.size());
     }
+
+    /** A job queued after the request's end would never run: the caller must be told to do it itself. */
+    @Test
+    void rollbackJobIsNotTakenOnceTheRequestHasEnded() {
+        Request request = new Request();
+        assertTrue(RequestSlots.hold(request.session, locks, take("a")));
+        request.end(true);
+        request.commitHasBegun = true;
+        assertFalse(RequestSlots.onRollback(request.session, () -> { }));
+    }
+
+    /** Slots added to a holding whose release has already run would never be released. */
+    @Test
+    void slotsTakenAfterTheRequestEndedAreGivenBackAtOnce() {
+        Request request = new Request();
+        assertTrue(RequestSlots.hold(request.session, locks, take("a")));
+        request.end(false);
+        request.commitHasBegun = true;
+        assertFalse(RequestSlots.hold(request.session, locks, take("b")));
+        assertEquals(0, locks.size());
+        assertEquals(Set.of(), RequestSlots.heldBy(request.session));
+    }
 }

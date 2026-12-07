@@ -21,6 +21,8 @@ final class RequestSlots {
         final List<SlotLocks.Held> held = new ArrayList<>();
         final Set<String> keys = new HashSet<>();
         final List<Runnable> onRollback = new ArrayList<>();
+        /** The session's transaction has ended and the release has run: nothing more may be kept here. */
+        boolean ended;
     }
 
     private RequestSlots() {
@@ -40,11 +42,13 @@ final class RequestSlots {
     static boolean hold(KeycloakSession session, SlotLocks locks, SlotLocks.Held taken) {
         try {
             Holding holding = (Holding) session.getAttribute(ATTRIBUTE);
-            if (holding == null) {
+            if (holding == null || holding.ended) {
+                // None yet, or one whose release has run already (slots added to it would never be released).
                 Holding fresh = new Holding();
                 session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {
                     @Override
                     protected void commitImpl() {
+                        fresh.ended = true;
                         releaseAll(locks, fresh);
                     }
 
@@ -59,6 +63,7 @@ final class RequestSlots {
                                 }
                             }
                         } finally {
+                            fresh.ended = true;
                             releaseAll(locks, fresh);
                         }
                     }
@@ -78,12 +83,12 @@ final class RequestSlots {
     /**
      * Has {@code job} run if the session's transaction rolls back, before the slots are given back:
      * whoever waits for one of them finds what the job wrote. False, with nothing kept, when the
-     * request holds nothing that ends with it.
+     * request holds nothing that ends with it or its transaction has ended already.
      */
     static boolean onRollback(KeycloakSession session, Runnable job) {
         Holding holding = (Holding) session.getAttribute(ATTRIBUTE);
-        if (holding == null) {
-            return false;
+        if (holding == null || holding.ended) {
+            return false;   // nothing held, or the transaction has ended: a job kept here would never run
         }
         holding.onRollback.add(job);
         return true;
