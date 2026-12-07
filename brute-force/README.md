@@ -83,7 +83,8 @@ Right after install:
   accounts (unless `source-limit` is 0) and against the account's limit for all strangers, and
   the owner has no familiar place yet that stays open while those are locked.
   First-time logins for one account also go one at a time (see
-  [Logins at the same moment](#logins-at-the-same-moment)), which a mass reconnect will meet.
+  [Logins at the same moment](#logins-at-the-same-moment)): in a mass reconnect they wait for
+  each other.
 
 The same holds after a restart of a single-node Keycloak (see [Clusters](#clusters)), except that
 such a restart leaves no old records behind.
@@ -278,16 +279,23 @@ is harmless without this module; it must be replace before the jar goes in.
 
 ## Logins at the same moment
 
-Keycloak's own protector refuses a second login for an account while one is being checked. This
-module does that only where it must:
+Since 26.8, Keycloak's own protector makes a second login for an account wait while one is
+being checked (older versions refused it). This module makes a login wait only where it must:
 
 - Logins from familiar addresses run in parallel freely; two from the same address go one at a
   time.
 - First-time logins for one account go one at a time, and so do first-time logins from one
-  address (across accounts). A login that arrives while another is being checked is refused like
-  a wrong password, nothing is counted, and a retry succeeds. On IRC through a fork ircd, that
-  ircd caches the refusal as a refused login for its negative-cache time (`SASL_NEGCACHE_TTL`,
-  60 s by default), so there the retry succeeds once that time has passed on that server.
+  address (across accounts).
+
+A login that arrives while another one it must follow is being checked waits its turn and then
+goes on as usual: two connections of one user that log in at the same moment both get in. The
+wait is at most 5 seconds. A login that has waited that long is refused like a wrong password
+and nothing is counted. On IRC through a fork ircd, that ircd caches such a refusal as a refused
+login for its negative-cache time (`SASL_NEGCACHE_TTL`, 60 s by default), so there the retry
+succeeds once that time has passed on that server.
+
+The waiting happens on one node. On a cluster each node keeps its own turns, as Keycloak's own
+protector does.
 
 ## Upgrading Keycloak
 
