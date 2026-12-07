@@ -511,12 +511,15 @@ and the path segment is percent-decoded.  An unknown user is 404 with body
 which is no IRC account.  The response is sent with `Cache-Control: no-store`.
 
 ```json
-{"id": "<uuid>", "username": "alice", "state": "ok", "reasons": [], "secondFactors": [],
+{"id": "<uuid>", "username": "alice", "state": "ok", "reasons": [], "locked": false, "secondFactors": [],
  "scram": {"salt": "<b64>", "iterations": 4096, "storedKey": "<b64>", "serverKey": "<b64>"}}
 ```
 
 `scram` is left out when the user has no SCRAM verifier, when the verifier no longer matches
-the user's current password, or when the user has a second factor (see "Second factor" below).
+the user's current password, when the user has a second factor (see "Second factor" below), or
+while the account is locked (see "Lockout" below).
+`locked` is always present: whether the realm's brute-force detection has the account locked for
+the time being.
 `secondFactors` is always present: the kinds of second factor the user has in Keycloak, `otp`
 (a one-time code) and `webauthn` (a security key), `[]` when there is none.  The response carries the StoredKey and ServerKey by design; the
 endpoint never logs them.
@@ -659,9 +662,17 @@ in a user update (`secretData` `{"storedKey", "serverKey"}`, `credentialData` `{
 "iterations"}`, all base64 but the count).  It is stored only when well formed: both keys 32
 bytes, a salt of 8 to 128 bytes, 4096 to 10000000 iterations.  Anything else is refused with 400
 and changes nothing, and a stored verifier that is not well formed is never served.  Keycloak
-cannot check that a loaded verifier belongs to the user's password (whoever may load one may set
-the password too); the user's next password login through the IRC flows replaces one that does
-not.
+cannot check that a loaded verifier belongs to the user's password; the user's next password
+login through the IRC flows replaces one that does not.
+
+**Who can load one.**  Loading a verifier gives the account a second password for IRC, and it
+goes through the user update, which Keycloak guards with the right to manage the user, not with
+the right to reset passwords.  For an admin with the `manage-users` role that is no difference:
+they can reset the password as well.  With fine-grained admin permissions it can be one: an admin
+who may manage a user but was explicitly denied *reset-password* can still load an IRC verifier
+for a password they know, and the user sees nothing change.  The jar does not check
+reset-password here.  If you hand out those two permissions separately, treat "manage" as
+including "set the IRC password".
 
 A password loaded pre-hashed through the admin API has no verifier until the user's first
 password login.  An LDAP-linked user has no local password for the verifier to follow, so after
@@ -707,6 +718,27 @@ A user who has a second factor in Keycloak cannot be reached by a password alone
 
 A passkey for passwordless login (`webauthn-passwordless`) is not a second factor here: it stands
 in for the password in the browser.
+
+### Lockout
+
+Keycloak's brute-force detection locks an account for a time after wrong passwords, and refuses
+every password login while the lock is on.  SCRAM is checked by the IRC server from the verifier
+alone, so the read endpoint asks the realm's brute-force protector, reports `locked`, and serves
+no verifier while it is true.  `state` and `reasons` stay what they are: the account itself is in
+order, and logins by ECDSA key or certificate are not held back by a lock that wrong passwords
+caused.  With brute-force detection off in the realm, `locked` is always `false`.  A user
+disabled by Keycloak's permanent lockout is `disabled`, like any disabled user.
+
+What this does not do:
+
+- A wrong SCRAM proof is refused by the IRC server and never reaches Keycloak, so it is not
+  counted there.  Guessing through SCRAM is limited by the IRC server alone; `locked` only
+  stops serving the verifier once guesses through Keycloak (PLAIN, the web) have locked the
+  account.
+- The endpoint is asked for a user, not for a login from somewhere.  A protector that locks per
+  place (the `brute-force` module in this repository: strangers are locked while the owner's
+  familiar addresses stay open) answers it with the lock for all strangers.  While that lock is
+  on, the owner can still log in with PLAIN from a familiar address, but not with SCRAM.
 
 ### Legacy attribute verifiers
 
