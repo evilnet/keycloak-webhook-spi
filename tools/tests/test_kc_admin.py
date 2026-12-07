@@ -116,5 +116,65 @@ class SessionRelogin(unittest.TestCase):
 
 
 
+class Redirects(unittest.TestCase):
+    """A real local server: the first path redirects, the second records what it was sent."""
+
+    def test_a_redirect_is_not_followed_so_the_token_goes_nowhere_else(self):
+        import http.server
+        import threading
+        seen = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = json.dumps({"access_token": "secret-token", "expires_in": 60}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/elsewhere":
+                    seen.append(self.headers.get("Authorization"))
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                else:
+                    self.send_response(302)
+                    self.send_header("Location", "/elsewhere")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            s = Session("http://127.0.0.1:%d" % server.server_address[1], "admin", "pw")
+            with self.assertRaisesRegex(RuntimeError, "HTTP 302"):
+                s.request("GET", "/admin/realms/r")
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertEqual(seen, [])   # the redirect target was never asked, so it never saw the token
+
+
+class PlainHttp(unittest.TestCase):
+    def test_https_and_this_machine_are_fine(self):
+        import kc_admin
+        for url in ("https://kc.example.org", "http://localhost:8080", "http://LOCALHOST", "http://127.0.0.1:8080",
+                    "http://127.8.9.1", "http://[::1]:8080", "http://kc.localhost"):
+            self.assertIsNone(kc_admin.plain_http_problem(url), url)
+
+    def test_plain_http_elsewhere_and_other_schemes_are_a_problem(self):
+        import kc_admin
+        for url in ("http://kc.example.org", "http://10.0.0.5:8080", "http://localhost.example.org", "ftp://localhost", "kc.example.org"):
+            self.assertIsNotNone(kc_admin.plain_http_problem(url), url)
+
+
 if __name__ == "__main__":
     unittest.main()
