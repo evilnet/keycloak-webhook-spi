@@ -343,12 +343,12 @@ check_unmarked_relay_warns() {
     code=$(login "$r" web fifth right-password 203.0.113.12)
     [ "$code" = 200 ] || { fail $name "setup: web + header 203.0.113.12 returned $code, expected 200"; return; }
     log=$(docker logs "$KC" 2>&1)
-    lines=$(printf '%s\n' "$log" | grep -E ' WARN +\[net\.afternet\.keycloak\.bruteforce\.' \
+    lines=$(printf '%s\n' "$log" | grep -E ' WARN +\[io\.github\.evilnet\.keycloak\.bruteforce\.' \
         | grep -F 'client unmarked in realm ircbf-check sent the X-IRC-Client-Address header' | grep -cF 'irc.relay=true')
     [ "$lines" = 1 ] || { fail $name "expected one WARN for client unmarked naming irc.relay=true, found $lines: $(printf '%s\n' "$log" | grep -F 'client unmarked in realm' || echo none)"; return; }
-    lines=$(printf '%s\n' "$log" | grep -E ' WARN +\[net\.afternet\.keycloak\.bruteforce\.' | grep -cF 'client web ')
+    lines=$(printf '%s\n' "$log" | grep -E ' WARN +\[io\.github\.evilnet\.keycloak\.bruteforce\.' | grep -cF 'client web ')
     [ "$lines" = 0 ] || { fail $name "expected no WARN for the public client web, found: $(printf '%s\n' "$log" | grep -E ' WARN .*client web ')"; return; }
-    lines=$(printf '%s\n' "$log" | grep -E ' DEBUG +\[net\.afternet\.keycloak\.bruteforce\.' \
+    lines=$(printf '%s\n' "$log" | grep -E ' DEBUG +\[io\.github\.evilnet\.keycloak\.bruteforce\.' \
         | grep -cF 'ignored the X-IRC-Client-Address header from client web ')
     [ "$lines" = 1 ] || { fail $name "expected the public client's ignored header logged once at debug level, found $lines lines"; return; }
     if printf '%s\n' "$log" | grep -qE '203\.0\.113\.1[12]\b'; then
@@ -922,7 +922,7 @@ behaviour_layer() {
     docker create --name "$KC" --network "$NET" \
         -e KC_BOOTSTRAP_ADMIN_USERNAME=$ADMIN_USER -e KC_BOOTSTRAP_ADMIN_PASSWORD=$ADMIN_PASSWORD \
         "quay.io/keycloak/keycloak:$VERSION" start-dev --import-realm \
-        --log-level=INFO,org.keycloak.services.DefaultKeycloakSessionFactory:debug,net.afternet.keycloak.bruteforce:debug \
+        --log-level=INFO,org.keycloak.services.DefaultKeycloakSessionFactory:debug,io.github.evilnet.keycloak.bruteforce:debug \
         --spi-brute-force-protector--irc-brute-force--shared-addresses=192.0.2.0/24 \
         --spi-brute-force-protector--irc-brute-force--source-limit=8 >/dev/null \
         || { fail keycloak-start "docker create failed for quay.io/keycloak/keycloak:$VERSION"; return; }

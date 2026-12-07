@@ -56,7 +56,7 @@ To confirm it is active:
 
 - The start-up log has the module's settings line:
   ```
-  INFO  [net.afternet.keycloak.bruteforce.IrcBruteForceProtectorFactory] (main) irc-brute-force: settings shared-addresses=(none) pool-factor=3 familiar-ttl=2592000 source-limit=30 source-window=600 ipv6-prefix=64
+  INFO  [io.github.evilnet.keycloak.bruteforce.IrcBruteForceProtectorFactory] (main) irc-brute-force: settings shared-addresses=(none) pool-factor=3 familiar-ttl=2592000 source-limit=30 source-window=600 ipv6-prefix=64
   ```
 - Server info (master realm, *Provider info*, or `GET /admin/serverinfo`) lists
   `bruteForceProtector` with two providers: `irc-brute-force` (order 100) and
@@ -66,7 +66,7 @@ To confirm it is active:
   `start --optimized` after the build did not print it again. On 26.8.2 it appears at start under
   `start-dev` as well. This is expected:
   ```
-  KC-SERVICES0047: irc-brute-force (net.afternet.keycloak.bruteforce.IrcBruteForceProtectorFactory) is implementing the internal SPI bruteForceProtector. This SPI is internal and may change without notice
+  KC-SERVICES0047: irc-brute-force (io.github.evilnet.keycloak.bruteforce.IrcBruteForceProtectorFactory) is implementing the internal SPI bruteForceProtector. This SPI is internal and may change without notice
   ```
   "Internal" means Keycloak may change this interface in any release. That is why the version is
   pinned and checked before every upgrade.
@@ -193,7 +193,7 @@ When a confidential client that is not marked sends the header on the password g
 logs a warning, once per client:
 
 ```
-WARN  [net.afternet.keycloak.bruteforce.IrcBruteForceProtector] (executor-thread-1) irc-brute-force: client <client id> in realm <realm> sent the X-IRC-Client-Address header on a password grant but is not marked as a relay: the header is ignored and every login it sends is counted under the connection's address (the relay's own). If it is a relay, set the client attribute irc.relay=true (logged once per client)
+WARN  [io.github.evilnet.keycloak.bruteforce.IrcBruteForceProtector] (executor-thread-1) irc-brute-force: client <client id> in realm <realm> sent the X-IRC-Client-Address header on a password grant but is not marked as a relay: the header is ignored and every login it sends is counted under the connection's address (the relay's own). If it is a relay, set the client attribute irc.relay=true (logged once per client)
 ```
 
 The warning appears only in a realm with Brute Force Detection on (with it off, Keycloak never
@@ -204,7 +204,7 @@ each Keycloak node since that node started, and for at most 1000 clients.
 A relay that sends no header (an older X3 or ircd) gives no such signal: check the attribute on
 every relay client yourself. Any other client that sends the header where it is ignored (a
 public client, the browser login) is logged once per client at debug level, naming the client
-(seen with `--log-level=INFO,net.afternet.keycloak.bruteforce:debug`). Neither line contains the
+(seen with `--log-level=INFO,io.github.evilnet.keycloak.bruteforce:debug`). Neither line contains the
 header's value.
 
 `irc.relay` is a grant of trust: a marked client chooses the source of every login it sends.
