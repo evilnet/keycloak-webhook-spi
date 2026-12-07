@@ -227,6 +227,7 @@ reset_counts() {
 #   same-moment-logins-all-get-in 198.51.100.96 (made familiar first), 203.0.113.140-144 (each new)
 #   browser-flow-header-ignored 198.51.100.48, and its runner's own address
 #   public-relay-not-relay      203.0.113.120, 203.0.113.121, and its runner's own address
+#   anonymous-registration-makes-no-relay  none (no login)
 #   pool-holds-under-burst      203.0.113.161-200 (40 strangers), 203.0.113.201
 #   spray-counts-under-burst    203.0.113.70 (users spray01-spray12, and fifth)
 #   pair-holds-under-burst      203.0.113.80
@@ -466,6 +467,19 @@ check_browser_flow_header_ignored() {
     [ "$code" = 200 ] || { fail $name "expected the relay password grant with header 198.51.100.48 to log in (browser failures not counted under that address), got $code"; return; }
     failures=$(status "$id" numFailures)
     [ -n "$failures" ] && [ "$failures" -gt 0 ] || { fail $name "expected the browser failures counted (numFailures > 0), got '$failures'"; return; }
+    pass $name
+}
+
+check_anonymous_registration_makes_no_relay() {
+    local name=anonymous-registration-makes-no-relay r code
+    start_runner anonreg || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    # The README's claim that only people the realm trusts with clients can make a relay rests on
+    # this: as Keycloak ships, nobody registers a client without a token.
+    code=$(docker exec "$r" curl -s -o /dev/null -w '%{http_code}' --max-time 30 -H 'Content-Type: application/json' \
+        --data '{"clientId":"anon-relay","publicClient":false,"directAccessGrantsEnabled":true,"attributes":{"irc.relay":"true"}}' \
+        "http://$KC:8080/realms/$REALM/clients-registrations/default")
+    [ "$code" = 403 ] || { fail $name "expected an anonymous client registration refused (403), got $code"; return; }
     pass $name
 }
 
@@ -912,6 +926,7 @@ check_detection_off() {
 
 CHECKS="provider-active stranger-locked-owner-open pool-caps-spread nonrelay-header-ignored unmarked-relay-warns
 relay-no-header shared-is-unknown source-limit parallel-two-addresses same-moment-logins-all-get-in browser-flow-header-ignored public-relay-not-relay
+anonymous-registration-makes-no-relay
 pool-holds-under-burst spray-counts-under-burst pair-holds-under-burst familiar-sources-in-parallel
 console-shows-pair-lock console-unlock-releases-pair event-carries-source lock-ends password-grant-success-is-counted
 familiar-failures-keep-the-record familiar-failure-leaves-the-pool-clock pool-ignores-quick-login

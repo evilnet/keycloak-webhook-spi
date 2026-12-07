@@ -217,12 +217,28 @@ public client, the browser login) is logged once per client at debug level, nami
 (seen with `--log-level=INFO,io.github.evilnet.keycloak.bruteforce:debug`). Neither line contains the
 header's value.
 
-`irc.relay` is a grant of trust: a marked client chooses the source of every login it sends.
-Whoever can create or edit a confidential client in the realm (the `manage-clients` or
-`create-client` roles, or dynamic client registration where it is allowed) can make a relay and
-then pick the address each of its logins is counted under. And the address a relay sends is only
-as good as what its own gateways told it: an ircd passes on the address a WEBIRC gateway names,
-so every WEBIRC block is part of the same chain of trust.
+`irc.relay` is a grant of trust, like a WEBIRC block in an ircd's configuration: a marked client
+chooses the source of every login it sends. Unlike a WEBIRC block it lives in the realm, not in
+the server's configuration, so it is held by whoever can make or edit a confidential client
+there. On Keycloak 26.8.2 (tried):
+
+- An admin with `manage-clients` can mark any client, and can read a relay's secret and send
+  logins as that relay.
+- A user with `create-client`, or anyone holding an initial access token (a `manage-clients`
+  admin makes those), can register a new confidential client with the mark and the password
+  grant through the client registration endpoint, and its header is believed.
+- `view-clients` or `query-clients` alone can do neither.
+- Anonymous client registration is refused as Keycloak ships (its Trusted Hosts policy). Opened
+  to a trusted host, a registered client can carry the mark, but Keycloak's Consent Required
+  policy makes it a client that needs user consent, which the password grant refuses, and the
+  registrant cannot switch that off. A realm that removed both policies would let anyone at a
+  trusted host make a relay.
+- OpenID Connect dynamic registration cannot set a client attribute at all.
+
+So give `create-client` and initial access tokens only to people you would let add a WEBIRC
+block, and leave the anonymous registration policies in place. And the address a relay sends is
+only as good as what its own gateways told it: an ircd passes on the address a WEBIRC gateway
+names, so every WEBIRC block is part of the same chain of trust.
 
 ## Shared addresses
 
