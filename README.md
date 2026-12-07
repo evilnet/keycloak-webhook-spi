@@ -511,12 +511,14 @@ and the path segment is percent-decoded.  An unknown user is 404 with body
 which is no IRC account.  The response is sent with `Cache-Control: no-store`.
 
 ```json
-{"id": "<uuid>", "username": "alice", "state": "ok", "reasons": [],
+{"id": "<uuid>", "username": "alice", "state": "ok", "reasons": [], "secondFactors": [],
  "scram": {"salt": "<b64>", "iterations": 4096, "storedKey": "<b64>", "serverKey": "<b64>"}}
 ```
 
-`scram` is left out when the user has no SCRAM verifier or when the verifier no longer matches
-the user's current password.  The response carries the StoredKey and ServerKey by design; the
+`scram` is left out when the user has no SCRAM verifier, when the verifier no longer matches
+the user's current password, or when the user has a second factor (see "Second factor" below).
+`secondFactors` is always present: the kinds of second factor the user has in Keycloak, `otp`
+(a one-time code) and `webauthn` (a security key), `[]` when there is none.  The response carries the StoredKey and ServerKey by design; the
 endpoint never logs them.
 
 `state` and `reasons` (see "Account state") are what a password login would find at that moment.
@@ -598,7 +600,8 @@ two new fields behaves as before.  `irc_reasons` is in the order "Account state"
   `Invalid user credentials` and no reason.  An account with a second factor (OTP) gets
   Keycloak's own answer until that factor is supplied: the right password without the code is
   refused exactly as a wrong password is, with no reason; the reasons come only with the
-  password and a valid code.
+  password and a valid code.  An account whose second factor the flow cannot check is refused
+  with `second_factor` (see "Second factor" under "SCRAM verifier").
 - A disabled account is refused before the password step by Keycloak's own username step
   (`Account disabled`), with or without the right password; that is unchanged and carries no
   `irc_*` fields.
@@ -678,9 +681,32 @@ makes the account page list the IRC login entry (read-only).  The copies are cop
 follow later edits to the flows they were copied from, nor the changes a Keycloak upgrade migrates
 into the built-in flows.
 
-IRC logins by SCRAM never involve a second factor: the IRC server checks
-them itself against what the read endpoint returns.  In the browser flow the verifier is derived
-when the username/password form succeeds, before any second factor is asked for.
+### Second factor
+
+A user who has a second factor in Keycloak cannot be reached by a password alone on IRC.
+
+- **SCRAM** proves the password only, and the IRC server checks it by itself.  So the read
+  endpoint serves no verifier for a user with a second factor; `secondFactors` says which kinds
+  the user has.  The verifier is still kept in step with the password (in the browser flow it is
+  derived when the username/password form succeeds), and is served again at the next password
+  login once the user has no second factor any more.
+- **A password grant** (what an IRC server does for PLAIN) is refused with the reason
+  `second_factor` unless the flow itself checked the factor:
+
+  ```json
+  {"error": "invalid_grant", "error_description": "Second factor required",
+   "irc_state": "second_factor", "irc_reasons": ["second_factor"], "irc_second_factors": ["webauthn"]}
+  ```
+
+  Keycloak's own OTP step checks a one-time code when the grant carries one (`totp`), and such
+  a login is complete; without the code Keycloak refuses it as it refuses a wrong password.  A
+  flow with no OTP step does not check it, and nothing in a password grant can check a security
+  key: those are refused as above, after the password proved right.
+- **Logins by ECDSA key or certificate**, and the browser sign-in behind OAUTHBEARER, are not
+  affected: `state` stays what it is, and Keycloak's browser flow asks for every factor itself.
+
+A passkey for passwordless login (`webauthn-passwordless`) is not a second factor here: it stands
+in for the password in the browser.
 
 ### Legacy attribute verifiers
 
