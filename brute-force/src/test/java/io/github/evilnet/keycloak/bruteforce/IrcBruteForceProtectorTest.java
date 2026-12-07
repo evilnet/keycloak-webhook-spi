@@ -38,6 +38,7 @@ import org.keycloak.models.SingleUseObjectProvider;
 import org.keycloak.models.UserLoginFailureModel;
 import org.keycloak.models.UserLoginFailureProvider;
 import org.keycloak.models.UserModel;
+import org.keycloak.sessions.AuthenticationSessionModel;
 import org.keycloak.urls.HostnameProvider;
 import org.keycloak.urls.UrlType;
 
@@ -231,6 +232,22 @@ class IrcBruteForceProtectorTest {
         assertEquals(0, f.sessionsOpened);
         f.end(false);
         assertEquals(1, f.sessionsOpened, "a session of its own, after the rollback");
+        assertEquals(2, f.slotsHeldWhenASessionOpened, "written before the request's locks are let go");
+        assertEquals(0, f.slots.size());
+    }
+
+    /** A login waiting for this one's slot must find the count: the slot is let go only after the write. */
+    @Test
+    void rolledBackFailureIsWrittenBeforeTheCheckSlotsAreReleased() {
+        Fixture f = new Fixture().request(TOKEN, "password", null, "198.51.100.4").client(client("plain", false, null));
+        f.authenticating();
+        IrcBruteForceProtector p = f.protector();
+        assertFalse(p.isTemporarilyDisabled(f.session, f.realm, f.user));
+        int checkSlots = f.slots.size();
+        assertTrue(checkSlots > 0, "the check takes slots");
+        p.failedLogin(f.realm, f.user, null, null, null);
+        f.end(false);
+        assertEquals(checkSlots + 2, f.slotsHeldWhenASessionOpened);
         assertEquals(0, f.slots.size());
     }
 
@@ -354,6 +371,8 @@ class IrcBruteForceProtectorTest {
         int failureRecordsAdded;
         /** Times the session factory was asked for, which is how a second session starts. */
         int sessionsOpened;
+        /** How many slots and write locks were held when it was last asked for. */
+        int slotsHeldWhenASessionOpened = -1;
 
         Fixture() {
             KeycloakContext ctx = fake(KeycloakContext.class, context);
@@ -385,6 +404,7 @@ class IrcBruteForceProtectorTest {
             s.put("setAttribute", a -> attributes.put((String) a[0], a[1]));
             s.put("getKeycloakSessionFactory", a -> {
                 sessionsOpened++;
+                slotsHeldWhenASessionOpened = slots.size();
                 throw new IllegalStateException("no second session in this test");
             });
             session = fake(KeycloakSession.class, s);
@@ -393,6 +413,13 @@ class IrcBruteForceProtectorTest {
 
         Fixture client(ClientModel c) {
             client = c;
+            return this;
+        }
+
+        /** A login is under way: the context has an authentication session. */
+        Fixture authenticating() {
+            AuthenticationSessionModel auth = fake(AuthenticationSessionModel.class, Map.of());
+            context.put("getAuthenticationSession", a -> auth);
             return this;
         }
 

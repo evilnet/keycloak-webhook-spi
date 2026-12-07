@@ -4,6 +4,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import org.jboss.logging.Logger;
 import org.keycloak.models.AbstractKeycloakTransaction;
 import org.keycloak.models.KeycloakSession;
 
@@ -14,10 +15,12 @@ import org.keycloak.models.KeycloakSession;
 final class RequestSlots {
 
     private static final String ATTRIBUTE = RequestSlots.class.getName();
+    private static final Logger log = Logger.getLogger(RequestSlots.class);
 
     private static final class Holding {
         final List<SlotLocks.Held> held = new ArrayList<>();
         final Set<String> keys = new HashSet<>();
+        final List<Runnable> onRollback = new ArrayList<>();
     }
 
     private RequestSlots() {
@@ -47,7 +50,17 @@ final class RequestSlots {
 
                     @Override
                     protected void rollbackImpl() {
-                        releaseAll(locks, fresh);
+                        try {
+                            for (Runnable job : fresh.onRollback) {
+                                try {
+                                    job.run();
+                                } catch (RuntimeException | LinkageError e) {
+                                    log.errorf(e, "irc-brute-force: a job for a rolled-back request failed");
+                                }
+                            }
+                        } finally {
+                            releaseAll(locks, fresh);
+                        }
                     }
                 });
                 session.setAttribute(ATTRIBUTE, fresh);
@@ -60,6 +73,20 @@ final class RequestSlots {
             locks.release(taken);
             return false;
         }
+    }
+
+    /**
+     * Has {@code job} run if the session's transaction rolls back, before the slots are given back:
+     * whoever waits for one of them finds what the job wrote. False, with nothing kept, when the
+     * request holds nothing that ends with it.
+     */
+    static boolean onRollback(KeycloakSession session, Runnable job) {
+        Holding holding = (Holding) session.getAttribute(ATTRIBUTE);
+        if (holding == null) {
+            return false;
+        }
+        holding.onRollback.add(job);
+        return true;
     }
 
     /** Gives back what one check took, leaving what earlier checks of the request hold. */

@@ -134,4 +134,44 @@ class RequestSlotsTest {
         two.end(false);
         assertEquals(0, locks.size());
     }
+
+    @Test
+    void rollbackJobRunsWhileTheSlotsAreStillHeld() {
+        Request request = new Request();
+        assertTrue(RequestSlots.hold(request.session, locks, take("a")));
+        List<Integer> heldWhenRun = new ArrayList<>();
+        assertTrue(RequestSlots.onRollback(request.session, () -> heldWhenRun.add(locks.size())));
+        request.end(false);
+        assertEquals(List.of(1), heldWhenRun);
+        assertEquals(0, locks.size());
+    }
+
+    @Test
+    void rollbackJobDoesNotRunOnCommit() {
+        Request request = new Request();
+        assertTrue(RequestSlots.hold(request.session, locks, take("a")));
+        List<Integer> ran = new ArrayList<>();
+        assertTrue(RequestSlots.onRollback(request.session, () -> ran.add(1)));
+        request.end(true);
+        assertEquals(List.of(), ran);
+        assertEquals(0, locks.size());
+    }
+
+    @Test
+    void failingRollbackJobStillGivesTheSlotsBack() {
+        Request request = new Request();
+        assertTrue(RequestSlots.hold(request.session, locks, take("a")));
+        assertTrue(RequestSlots.onRollback(request.session, () -> {
+            throw new IllegalStateException("job failed");
+        }));
+        request.end(false);
+        assertEquals(0, locks.size());
+    }
+
+    @Test
+    void requestThatHoldsNothingTakesNoRollbackJob() {
+        Request request = new Request();
+        assertFalse(RequestSlots.onRollback(request.session, () -> { }));
+        assertEquals(0, request.afterCompletion.size());
+    }
 }

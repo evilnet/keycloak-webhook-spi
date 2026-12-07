@@ -104,25 +104,33 @@ final class IrcBruteForceProtector implements BruteForceProtector {
         if (src.known() && settings.sourceLimit() > 0) {
             writeKeys.add(WRITE + Records.sourceKey(realmId, src));
         }
+        String unlocked = holdForWriting(writeKeys);
         // The count must not go with the request: if the request rolls back, the failure is written
-        // again, in a transaction of its own, once the rollback is done.
+        // again, in a transaction of its own, before the request's slots and write locks are let go,
+        // so a login waiting for one of them finds it.
         Runnable apart = () -> recordFailureApart(writeKeys, realmId, userId, src, now);
-        try {
-            session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {
-                @Override
-                protected void commitImpl() {
-                }
+        if (!RequestSlots.onRollback(session, apart)) {
+            // The request holds nothing that ends with it: a hook of its own.
+            try {
+                session.getTransactionManager().enlistAfterCompletion(new AbstractKeycloakTransaction() {
+                    @Override
+                    protected void commitImpl() {
+                    }
 
-                @Override
-                protected void rollbackImpl() {
-                    apart.run();
-                }
-            });
-        } catch (RuntimeException e) {
-            apart.run();   // a commit has begun: nothing written in this session now would be kept
-            return;
+                    @Override
+                    protected void rollbackImpl() {
+                        apart.run();
+                    }
+                });
+            } catch (RuntimeException e) {
+                apart.run();   // a commit has begun: nothing written in this session now would be kept
+                return;
+            }
         }
-        holdForWriting(writeKeys, userId, src);
+        if (unlocked != null) {
+            log.warnf("irc-brute-force: recording for user %s from %s without the write lock (%s)", userId, src.key(),
+                    unlocked);
+        }
         try {
             recordFailure(session, realm, userId, src, now);
         } catch (RuntimeException e) {
@@ -148,21 +156,22 @@ final class IrcBruteForceProtector implements BruteForceProtector {
     }
 
     /**
-     * Takes the write locks this request does not hold yet and keeps them until the request ends. A
-     * lock that cannot be had in time, or cannot be kept, is not waited for further: the failure is
-     * recorded all the same, since an inexact count is better than none.
+     * Takes the write locks this request does not hold yet and keeps them until the request ends.
+     * Null when it holds them all; else why not. A lock that cannot be had in time, or cannot be
+     * kept, is not waited for further: the failure is recorded all the same, since an inexact count
+     * is better than none.
      */
-    private void holdForWriting(List<String> writeKeys, String userId, Source src) {
+    private String holdForWriting(List<String> writeKeys) {
         Set<String> already = RequestSlots.heldBy(session);
         List<String> missing = writeKeys.stream().filter(key -> !already.contains(key)).toList();
         if (missing.isEmpty()) {
-            return;
+            return null;
         }
         SlotLocks.Held taken = node.slots().acquire(missing, node.writeWaitMillis());
-        if (taken == null || !RequestSlots.hold(session, node.slots(), taken)) {
-            log.warnf("irc-brute-force: recording for user %s from %s without the write lock (%s)", userId, src.key(),
-                    taken == null ? "waited too long for it" : "it could not be kept until the request ends");
+        if (taken == null) {
+            return "waited too long for it";
         }
+        return RequestSlots.hold(session, node.slots(), taken) ? null : "it could not be kept until the request ends";
     }
 
     private void recordFailure(KeycloakSession s, RealmModel realm, String userId, Source src, long now) {
