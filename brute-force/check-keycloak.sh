@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Does this module still fit a Keycloak version? Needs only Docker.
 #
-#   check-keycloak.sh [--interface|--behaviour] [--only <check-name>] <keycloak-version>
+#   check-keycloak.sh [--interface|--behaviour] [--postgres] [--only <check-name>] <keycloak-version>
 #   check-keycloak.sh --interface --accept <keycloak-version>
 #
 # With neither --interface nor --behaviour, both layers run. Each failed check prints
@@ -18,6 +18,9 @@
 # official Keycloak image with it on a docker network of its own, and drives the token endpoint and
 # the admin REST API with curl from small containers on that network. --only runs one behaviour
 # check (after provider-active). IRCBF_CHECK_LOG=<file> keeps the Keycloak log of the run.
+# By default the server runs as `start-dev` (its built-in H2 database, local caches). --postgres
+# runs it as a production `start` against a PostgreSQL container instead, which is what puts the
+# per-account record's row under a real database's locking.
 #
 # Everything either layer creates is named ircbf-check-<random>-... and removed on exit; nothing
 # publishes a host port; Maven and javap run as the calling user.
@@ -28,6 +31,7 @@ set -u -o pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 MAVEN_IMAGE=maven:3.9-eclipse-temurin-21
 CURL_IMAGE=curlimages/curl:8.11.0
+POSTGRES_IMAGE=postgres:17-alpine
 REALM=ircbf-check
 ADMIN_USER=admin
 ADMIN_PASSWORD=ircbf-check-admin
@@ -36,13 +40,14 @@ ADMIN_PASSWORD=ircbf-check-admin
 REFUSED=400
 
 usage() {
-    echo "usage: $0 [--interface|--behaviour] [--only <check-name>] <keycloak-version>" >&2
+    echo "usage: $0 [--interface|--behaviour] [--postgres] [--only <check-name>] <keycloak-version>" >&2
     echo "       $0 --interface --accept <keycloak-version>" >&2
     exit 2
 }
 
 LAYER=both
 ACCEPT=0
+POSTGRES=0
 ONLY=
 VERSION=
 while [ $# -gt 0 ]; do
@@ -50,6 +55,7 @@ while [ $# -gt 0 ]; do
         --interface) LAYER=interface ;;
         --behaviour) LAYER=behaviour ;;
         --accept) ACCEPT=1 ;;
+        --postgres) POSTGRES=1 ;;
         --only) shift; [ $# -gt 0 ] || usage; ONLY=$1 ;;
         -h|--help) usage ;;
         -*) usage ;;
@@ -58,6 +64,10 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ -n "$VERSION" ] || usage
+if [ $POSTGRES = 1 ] && [ "$LAYER" = interface ]; then
+    echo "--postgres is for the behaviour layer: the interface layer starts no server" >&2
+    usage
+fi
 if [ $ACCEPT = 1 ] && [ "$LAYER" != interface ]; then
     echo "--accept rewrites the interface baseline: use it with --interface" >&2
     usage
@@ -73,6 +83,7 @@ pass() { echo "PASS $1"; }
 RUN="ircbf-check-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 NET=$RUN
 KC=$RUN-kc
+DB=$RUN-db
 ADMIN_RUNNER=$RUN-admin
 TMP=
 CREATED=()
@@ -98,6 +109,25 @@ start_runner() {
     RUNNER=$RUN-$1
     CREATED+=("$RUNNER")
     docker run -d --name "$RUNNER" --network "$NET" --entrypoint sleep "$CURL_IMAGE" 3600 >/dev/null
+}
+
+# wait_for_realm WHEN: until the check realm answers; WHEN (start, restart) is for the messages.
+wait_for_realm() {
+    local when=$1 waited=0
+    until [ "$(docker exec "$ADMIN_RUNNER" curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://$KC:8080/realms/$REALM")" = 200 ]; do
+        if [ "$(docker inspect -f '{{.State.Running}}' "$KC" 2>/dev/null)" != true ]; then
+            fail keycloak-$when "Keycloak exited during $when; last log lines:"
+            docker logs --tail 30 "$KC" 2>&1
+            return 1
+        fi
+        waited=$((waited + 2))
+        if [ $waited -ge 300 ]; then
+            fail keycloak-$when "realm $REALM not reachable after 300 s; last log lines:"
+            docker logs --tail 30 "$KC" 2>&1
+            return 1
+        fi
+        sleep 2
+    done
 }
 
 # login RUNNER CLIENT USER PASSWORD [HEADER-ADDRESS [ONE-TIME-CODE]]: prints the token endpoint's
@@ -243,6 +273,7 @@ reset_counts() {
 #   detection-off               203.0.113.60
 #   otp-failure-never-disables  203.0.113.51 (user otpuser)
 #   permanent-lockout-not-applied 203.0.113.40
+#   restart-keeps-the-account-lock 198.51.100.112 (made familiar first), 203.0.113.211-222
 # Every check also runs curl from a container of its own, so the connection address is its own too.
 
 check_provider_active() {
@@ -924,6 +955,48 @@ check_detection_off() {
     pass $name
 }
 
+check_restart_keeps_the_account_lock() {
+    local name=restart-keeps-the-account-lock r code i id before after disabled
+    start_runner restart && reset_counts || { fail $name "setup failed"; return; }
+    r=$RUNNER
+    id=$(user_id owner)
+    code=$(login "$r" relay owner right-password 198.51.100.112)
+    [ "$code" = 200 ] || { fail $name "setup: owner's familiar login from 198.51.100.112 returned $code"; return; }
+    # Nine strangers' failures lock owner for all strangers (3 x pool-factor 3); three from one
+    # address lock that address for third.
+    for i in 1 2 3 4 5 6 7 8 9; do login "$r" relay owner wrong-password 203.0.113.21$i >/dev/null; done
+    for i in 1 2 3; do login "$r" relay third wrong-password 203.0.113.220 >/dev/null; done
+    code=$(login "$r" relay owner right-password 198.51.100.112)
+    [ "$code" = 200 ] || { fail $name "before the restart: expected owner's familiar address open, got $code"; return; }
+    code=$(login "$r" relay third right-password 203.0.113.220)
+    [ "$code" = "$REFUSED" ] || { fail $name "before the restart: expected 203.0.113.220 locked for third, got $code"; return; }
+    before=$(status "$id" numFailures)
+    docker restart "$KC" >/dev/null || { fail $name "could not restart Keycloak"; return; }
+    wait_for_realm restart || return
+    # What the README says a single-node restart keeps and forgets, with persistent login failures
+    # (Keycloak's default since 26.8). Kept: the per-account record, so the lock for all strangers.
+    after=$(status "$id" numFailures)
+    [ -n "$before" ] && [ "$after" = "$before" ] || { fail $name "expected the per-account record kept (numFailures $before), got '$after'"; return; }
+    # The lock is a minute long and a restart can take most of that: one more stranger's failure is
+    # refused while it is on, and puts it back on (a tenth failure on the kept count) if it has ended.
+    login "$r" relay owner wrong-password 203.0.113.221 >/dev/null
+    code=$(login "$r" relay owner right-password 203.0.113.222)
+    [ "$code" = "$REFUSED" ] || { fail $name "expected owner locked for a new address after the restart, got $code"; return; }
+    # Forgotten: familiar addresses (the owner is a stranger again, so the lock holds them too) ...
+    code=$(login "$r" relay owner right-password 198.51.100.112)
+    [ "$code" = "$REFUSED" ] || { fail $name "expected owner's formerly familiar address refused after the restart (README: Clusters), got $code"; return; }
+    # ... and the locks of single addresses (a weak guard: that lock is a minute long too, and
+    # passes this line as well once its time is up).
+    code=$(login "$r" relay third right-password 203.0.113.220)
+    [ "$code" = 200 ] || { fail $name "expected 203.0.113.220's lock for third gone after the restart, got $code"; return; }
+    # Unlocking all users, as the README advises after a restart, opens the owner again.
+    reset_counts || { fail $name "unlock all users failed"; return; }
+    code=$(login "$r" relay owner right-password 198.51.100.112)
+    [ "$code" = 200 ] || { fail $name "expected owner to log in after unlock all users, got $code"; return; }
+    pass $name
+}
+
+# restart-keeps-the-account-lock restarts the server, which forgets every familiar address: keep it last.
 CHECKS="provider-active stranger-locked-owner-open pool-caps-spread nonrelay-header-ignored unmarked-relay-warns
 relay-no-header shared-is-unknown source-limit parallel-two-addresses same-moment-logins-all-get-in browser-flow-header-ignored public-relay-not-relay
 anonymous-registration-makes-no-relay
@@ -931,7 +1004,7 @@ pool-holds-under-burst spray-counts-under-burst pair-holds-under-burst familiar-
 console-shows-pair-lock console-unlock-releases-pair event-carries-source lock-ends password-grant-success-is-counted
 familiar-failures-keep-the-record familiar-failure-leaves-the-pool-clock pool-ignores-quick-login
 detection-off otp-failure-never-disables
-permanent-lockout-not-applied"
+permanent-lockout-not-applied restart-keeps-the-account-lock"
 
 behaviour_layer() {
     local c found=0
@@ -959,11 +1032,29 @@ behaviour_layer() {
     fi
     docker cp "$RUN-build:/tmp/provider.jar" "$TMP/irc-brute-force.jar" >/dev/null || { fail build "could not copy the jar out"; return; }
 
-    echo "starting Keycloak $VERSION"
+    # start-dev: the built-in H2 database and local caches. --postgres: a production start against
+    # PostgreSQL (plain HTTP inside the check's own network; the database password is the run's name).
+    local mode=(start-dev) waited=0
+    if [ $POSTGRES = 1 ]; then
+        echo "starting PostgreSQL ($POSTGRES_IMAGE)"
+        CREATED+=("$DB")
+        docker run -d --name "$DB" --network "$NET" -e POSTGRES_DB=keycloak -e POSTGRES_USER=keycloak \
+            -e POSTGRES_PASSWORD="$RUN" "$POSTGRES_IMAGE" >/dev/null \
+            || { fail keycloak-start "could not start a PostgreSQL container ($POSTGRES_IMAGE)"; return; }
+        until docker exec "$DB" pg_isready -q -U keycloak -d keycloak >/dev/null 2>&1; do
+            waited=$((waited + 1))
+            [ $waited -lt 60 ] || { fail keycloak-start "PostgreSQL not ready after 60 s"; docker logs --tail 20 "$DB" 2>&1; return; }
+            sleep 1
+        done
+        mode=(start --db postgres --db-url-host "$DB" --db-url-database keycloak --db-username keycloak
+              --db-password "$RUN" --http-enabled true --hostname-strict false)
+    fi
+
+    echo "starting Keycloak $VERSION (${mode[0]})"
     CREATED+=("$KC")
     docker create --name "$KC" --network "$NET" \
         -e KC_BOOTSTRAP_ADMIN_USERNAME=$ADMIN_USER -e KC_BOOTSTRAP_ADMIN_PASSWORD=$ADMIN_PASSWORD \
-        "quay.io/keycloak/keycloak:$VERSION" start-dev --import-realm \
+        "quay.io/keycloak/keycloak:$VERSION" "${mode[@]}" --import-realm \
         --log-level=INFO,org.keycloak.services.DefaultKeycloakSessionFactory:debug,io.github.evilnet.keycloak.bruteforce:debug \
         --spi-brute-force-protector--irc-brute-force--shared-addresses=192.0.2.0/24 \
         --spi-brute-force-protector--irc-brute-force--source-limit=8 >/dev/null \
@@ -974,21 +1065,7 @@ behaviour_layer() {
 
     start_runner admin || { fail keycloak-start "could not start a curl container ($CURL_IMAGE)"; return; }
     ADMIN_RUNNER=$RUNNER
-    local waited=0
-    until [ "$(docker exec "$ADMIN_RUNNER" curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://$KC:8080/realms/$REALM")" = 200 ]; do
-        if [ "$(docker inspect -f '{{.State.Running}}' "$KC" 2>/dev/null)" != true ]; then
-            fail keycloak-start "Keycloak exited during start; last log lines:"
-            docker logs --tail 30 "$KC" 2>&1
-            return
-        fi
-        waited=$((waited + 2))
-        if [ $waited -ge 300 ]; then
-            fail keycloak-start "realm $REALM not reachable after 300 s; last log lines:"
-            docker logs --tail 30 "$KC" 2>&1
-            return
-        fi
-        sleep 2
-    done
+    wait_for_realm start || return
 
     local internal
     internal=$(docker logs "$KC" 2>&1 | grep -i 'internal' | grep -i 'irc-brute-force\|bruteForceProtector' || true)

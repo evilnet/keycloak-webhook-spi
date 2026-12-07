@@ -306,10 +306,27 @@ is harmless without this module; it must be replace before the jar goes in.
   refuse that login (Keycloak then checks the password as usual) and logs
   `irc-brute-force: could not read records for user <id> from <source>; not refusing` as a
   warning. A store that cannot be read therefore means no brute-force limit until it can.
+- **A lock on one address only.** The user's lock status then says locked (`disabled` is true)
+  with `failedLoginNotBefore` 0: that field is the lock for all strangers. When an address's own
+  lock ends is in its lock event (`not_before`).
 - **Source locks** (one address across accounts) have no manual release. They end by themselves
   `source-window` after that address's first counted failure.
 - One known edge: an unlock that happens while a failed login for that user is being recorded may
   not take. If the user still shows as locked, click *Unlock* again.
+
+## What it stores
+
+- Per account: Keycloak's own per-account record, as without the module, and one small record
+  beside it.
+- Per counted failure from an address that is not familiar to the account: one record for that
+  account and address, kept for the realm's Failure reset time (12 hours by default).
+- Per familiar address of an account: one record, kept for `familiar-ttl`.
+- Per address with failures: one record, kept for `source-window`.
+
+A refused login writes nothing. So the records strangers can make for one account stop growing
+once it is locked for strangers (at Max login failures × `pool-factor`, 90 with the defaults,
+then about one more each time that lock ends), and those one address can make stop at
+`source-limit` per `source-window`. On a cluster these records are copied to every node.
 
 ## Logins at the same moment
 
@@ -342,8 +359,8 @@ The module uses an internal Keycloak interface, so:
    brute-force/check-keycloak.sh <new version>
    ```
    It needs Docker and network access to Docker Hub (the images `maven:3.9-eclipse-temurin-21`
-   and `curlimages/curl:8.11.0`), quay.io (`quay.io/keycloak/keycloak:<new version>`) and Maven
-   Central (that version's Keycloak jars and Maven's plugins). It takes three to four minutes and
+   and `curlimages/curl:8.11.0`, and `postgres:17-alpine` with `--postgres`), quay.io (`quay.io/keycloak/keycloak:<new version>`) and Maven
+   Central (that version's Keycloak jars and Maven's plugins). It takes four to five minutes and
    cleans up after itself: everything it creates is named `ircbf-check-<random>-…`, it publishes
    no port and touches no other container. It leaves the images it pulled in Docker, and what
    the build downloaded (that version's Keycloak jars, Maven's plugins) in `~/.m2`.
@@ -362,8 +379,11 @@ What the two layers do:
 - **Behaviour** (a real server). Starts that version's official image with the jar and drives
   logins and the admin API through every rule in this README: the owner at a familiar address
   stays open while strangers are locked, relay headers count only where they should, the console
-  shows and releases locks, a lock ends when its time is up, parallel logins, and so on. Run it
-  alone with `--behaviour`; one check with `--only <check name>`.
+  shows and releases locks, a lock ends when its time is up, parallel logins, a restart, and so
+  on. Run it alone with `--behaviour`; one check with `--only <check name>`. The server runs as
+  `start-dev` (its built-in H2 database). With `--postgres` it runs as a production `start`
+  against a PostgreSQL container, which is closer to a real install: run that too before an
+  upgrade if your Keycloak uses PostgreSQL.
 
 What the FAIL lines mean:
 
@@ -458,12 +478,15 @@ login is noted (its address becomes familiar, the count for that address ends) o
 request has committed, so a login that fails at a later step leaves no familiar mark. The
 same-moment guard and the locks that keep two updates of one count apart are per node, as
 Keycloak's own guard is. Two nodes updating the same count at the same moment can lose one of
-the two updates, so across nodes a limit can be passed by a few attempts.
+the two updates, so across nodes a limit can be passed by a few attempts. The same goes for an
+account's first failure arriving on two nodes at once: each node starts that account's counts
+afresh, and the address count of one of the two failures is dropped.
 
 What a restart forgets depends on where Keycloak keeps each record. With persistent login
 failures (the default since 26.8) the per-account record, which holds the count of all
 strangers, is a database row and outlives a restart; the single-use object store, which holds
 the per-address counts, the familiar addresses and that count's clock, does not on a single
-node (from Keycloak's source; not tried). So after such a restart an account's lock for all
-strangers can still be on while every owner counts as a stranger until their next successful
-login: unlock all users after a restart if that matters to you.
+node. So after such a restart an account's lock for all strangers can still be on while every
+owner counts as a stranger until their next successful login, and is refused with the
+strangers until that lock ends: unlock all users after a restart if that matters to you. (Tried
+on 26.8.2; the upgrade check restarts the server to see it.)
