@@ -16,14 +16,16 @@ A reusable Keycloak extension that sends admin and user events to configurable w
 ### Build
 
 ```bash
-mvn clean package
+mvn clean package                      # the webhook jar
+mvn -f shim/pom.xml clean package      # the shim jar (see "The shim jar")
 ```
 
 ### Deploy
 
 ```bash
-# Copy JAR to Keycloak providers directory
+# Copy the JARs to Keycloak providers directory
 cp target/keycloak-webhook-spi-1.0.0-SNAPSHOT.jar /opt/keycloak/providers/
+cp shim/target/keycloak-irc-shim-1.0.0-SNAPSHOT.jar /opt/keycloak/providers/
 
 # Rebuild Keycloak (required for new providers)
 /opt/keycloak/bin/kc.sh build
@@ -163,6 +165,167 @@ copy of an accepted event (same event id, a signature no newer than the last acc
 one); this SPI's own retry of an accepted event, signed again with a newer `t`, is
 answered 200 and not acted on again, so a lost answer never applies an event twice.
 
+## The shim jar
+
+`shim/` builds a second, small jar, `keycloak-irc-shim`.  It holds the providers a realm's stored
+data depends on, so that they stay loaded while the larger jar is being updated or is taken out:
+without the provider that a stored value names, Keycloak cannot use that value.  It uses only
+Keycloak's provider interfaces (nothing from `keycloak-services`); the ones it uses have gained
+methods between Keycloak 15 and 26.8 but lost or changed none.
+
+For now it holds the two legacy password hash providers below.  Install it next to the other jar
+and keep it installed for as long as a password stored as `x3-md5` or `ldap-ssha` remains; without
+it such a password is refused as wrong.
+
+## Legacy password hashes
+
+When an LDAP directory is retired, its password hashes can be loaded into Keycloak
+and still verify, so nobody needs a password reset.  The shim jar registers two
+verify-only password hash providers:
+
+| Algorithm id | Source | `secretData.value` | `secretData.salt` |
+|---|---|---|---|
+| `x3-md5` | X3's unsalted `{MD5}` | base64 of the 16-byte MD5 | `""` |
+| `ldap-ssha` | OpenLDAP `{SSHA}` | base64 of the 20-byte SHA-1 | base64 of the salt bytes |
+
+Both use `hashIterations` 1.  Load them as a pre-hashed credential on an existing
+user (the user id is kept):
+
+```json
+{"type": "password",
+ "secretData": "{\"value\":\"Xr4ilOzQ4PCOq3aQ0qbuaQ==\",\"salt\":\"\"}",
+ "credentialData": "{\"hashIterations\":1,\"algorithm\":\"x3-md5\"}"}
+```
+
+A password that contains non-ASCII characters may have been hashed from its
+ISO-8859-1 or its UTF-8 bytes, so both are tried; the ISO-8859-1 attempt is made only
+when every character typed is in ISO-8859-1 (a character outside it would otherwise
+stand in for `?`).  That attempt covers a password typed in a UTF-8 client: Keycloak
+decodes the grant's form as UTF-8, so a client that sends the password as raw Latin-1
+bytes is refused, and it is the IRC server's job to transcode such a password to UTF-8
+before the grant.  So for such a password two spellings match one hash (the character typed in
+a UTF-8 client, and the two characters its Latin-1 bytes look like when read as UTF-8).
+The providers never produce hashes: after the first successful login Keycloak re-hashes the
+password to the realm's hashing policy, and the legacy hash is gone.  For the same reason neither
+may be named as the realm's hash algorithm (`hashAlgorithm(x3-md5)` in the password policy): no
+password could be set.
+
+### Loading LDAP password hashes
+
+`tools/import_ldap_hashes.py` (standard library only, Python 3.9+) reads an LDIF export of
+the directory and loads each user's `{MD5}` or `{SSHA}` hash into the Keycloak user that was
+linked to that directory entry, through the admin API, in the form above.  Export the users with
+`ldapsearch -LLL` (its `userPassword::` base64 lines and plain `userPassword:` lines are both
+read).  It works in two steps, one before the users are unlinked and one after:
+
+```bash
+export KC_ADMIN_PASS=...
+# 1. while the users are still linked: record which Keycloak user each entry is linked to
+tools/import_ldap_hashes.py --ldif users.ldif --url https://kc.example --realm myrealm \
+    --admin-user admin --admin-pass-env KC_ADMIN_PASS --record-links links.json
+# 2. after "Unlink users": a dry run, then the load, both by that record
+tools/import_ldap_hashes.py ... --links links.json             # dry run: changes nothing
+tools/import_ldap_hashes.py ... --links links.json --apply     # loads the hashes
+```
+
+**Why two steps.**  A user name cannot tell a former LDAP user from another account of that name.
+If the directory has `uid=foo` and Keycloak has a `foo` that never came from the directory (the
+sync skips such an entry), matching by name would load the directory's password onto that other
+account.  While a user is linked, Keycloak keeps the entry's DN on it (`LDAP_ENTRY_DN`); "Unlink
+users" removes that attribute but keeps the user's id (tried on Keycloak 26.4.7 and 26.8.2).  So
+the link is recorded before the unlink, and the load afterwards goes by user id.  An entry that
+was not recorded is `not-recorded` and is never loaded.  `links.json` holds DNs, user ids and user
+names, no hashes.
+
+`--match-by-username` matches by name instead, for a realm where no such clash can exist.  The
+tool refuses `--apply` unless one of `--links` and `--match-by-username` is given.
+
+**Before the maintenance window, while the directory is still connected:**
+
+1. Run the LDAP provider's "Sync all users".  A directory entry Keycloak never imported has no
+   Keycloak user, and once the provider is removed it can no longer be imported.
+2. Take the scheme census (the `ldapsearch` command below).
+3. Take an export and run the tool with `--record-links`.  It only reads.  Each entry is
+   `recorded`, `no-such-user`, or `not-linked-to-this-entry` (a user of that name exists but is not
+   linked to this entry: another account, or the same uid elsewhere in the directory).  Fix what
+   can be fixed now, and run it again until the counts are what you expect.  It refuses a file
+   that has an entry twice, and two entries that are linked to one user.
+
+**In the window:** back up Keycloak's database, block password
+changes (IRC services and Keycloak), take the final LDIF export, run `--record-links` once more
+if users were added since, unlink the users from the LDAP
+provider (Keycloak's "Unlink users": the accounts and their ids stay, their LDAP passwords go) and
+remove the provider, then run the tool with `--links` as a dry run (the entries now show as
+`would-load`) and with `--apply`.  Until the load finishes, password logins fail.  After it, the
+original passwords log in.  Loading a hash makes no SCRAM verifier, and neither does the login
+that re-hashes it: the `scramSha256` policy makes one only when a password is set through
+Keycloak.
+
+Before it loads anything, `--apply` checks that Keycloak has the hash providers the entries need
+(`x3-md5`, `ldap-ssha`) and stops if not: without the shim jar the load would succeed, the users
+could not log in, and a second run would skip them as `already-has-password`.  Only the credential
+is written to a user, nothing else of the account.
+
+**The way back is the database backup:** restoring it brings the provider and the users' links
+back.  Nothing else has been tried.
+
+**Afterwards:** Keycloak re-hashes a loaded password at that user's next password login.  An
+account that never logs in with its password again keeps the loaded hash, for `x3-md5` an
+unsalted MD5, for as long as it exists.  This counts them, in Keycloak's database:
+
+```sql
+SELECT count(*) FROM credential
+ WHERE type = 'password' AND (credential_data LIKE '%x3-md5%' OR credential_data LIKE '%ldap-ssha%');
+```
+
+The only way to end it is to remove those passwords after a date of your choosing, after which
+such a user has to reset their password.
+
+A user still linked to a user-storage provider is not loaded: it is reported `linked`.
+`--allow-linked` loads such users anyway, which freezes their passwords, because Keycloak asks
+the directory only about a user who has no local password: a password changed in the directory is
+then refused and the old one still logs in; a password reset through Keycloak answers 204, yet the
+new password is refused and the old one still logs in; and a later run reports
+`already-has-password`, so it cannot refresh the hash.
+
+It prints one line per outcome with its count, never a hash:
+
+| Outcome | Meaning |
+|---|---|
+| `recorded` | `--record-links`: the entry's Keycloak user was written to the links file |
+| `not-linked-to-this-entry` | `--record-links`: a user of that name exists but is not linked to this directory entry |
+| `not-recorded` | `--links`: the entry is not in the links file; never loaded |
+| `loaded` (`would-load` without `--apply`) | the hash was loaded |
+| `linked` | the user is still linked to a user-storage provider (LDAP); not loaded unless `--allow-linked` |
+| `already-has-password` | the user has a password credential; left alone, so a second run loads nothing |
+| `no-such-user` | no Keycloak user of that name |
+| `no-password` | the entry has no `userPassword` |
+| `unsupported:<scheme>` | another scheme (`{CRYPT}`, ...), no scheme prefix, a `{MD5}`/`{SSHA}` value that is not a valid hash (`unsupported:{MD5}(malformed)`; X3's older `$SEED` hashes show up this way and need a password reset), several values (`unsupported:(several values)`), or a base64 value that does not decode (`unsupported:(undecodable)`); not loaded |
+| `failed` | the admin API refused that user; the reason is printed on standard error by user name, and the run goes on |
+
+Exit status: 0 when no user failed, 1 when at least one did, 2 on a usage error or when
+the admin login or the connection fails (a connection lost part-way first prints the counts of
+what was done until then).  The admin password comes from the environment
+variable named by `--admin-pass-env`, never the command line.  The tool refuses a plain `http://`
+URL unless it points at this machine (`localhost`, a loopback address), because the admin password
+and token would cross the network in clear; `--allow-http` overrides that.  It never follows a
+redirect.  The tool logs in again during a
+long run (before the admin token expires, or when a request answers 401), so a large file is
+not cut off by the master realm's token lifespan (60 s by default).
+
+To see which schemes the directory holds before exporting (this prints scheme names and
+counts only, no hashes; it reads every `userPassword` from the directory, so use `ldaps://` or add
+`-ZZ` for StartTLS unless you run it on the directory host itself; `{CRYPT}` and other schemes the tool reports as unsupported show up
+here):
+
+```bash
+ldapsearch -x -LLL -o ldif-wrap=no -H ldap://HOST -D 'ADMIN_DN' -W -b 'USERS_BASE' \
+  '(userPassword=*)' userPassword \
+| awk '/^userPassword:: /{cmd="echo " $2 " | base64 -d"; cmd | getline v; close(cmd); print v}
+       /^userPassword: /{print $2}' \
+| sed -E 's/^(\{[^}]+\}).*/\1/; t; s/.*/(no scheme prefix)/' | sort | uniq -c
+```
+
 ## Docker Integration
 
 ### Custom Keycloak Image
@@ -170,7 +333,7 @@ answered 200 and not acted on again, so a lost answer never applies an event twi
 ```dockerfile
 FROM quay.io/keycloak/keycloak:26.0.0
 
-COPY keycloak-webhook-spi-1.0.0-SNAPSHOT.jar /opt/keycloak/providers/
+COPY keycloak-webhook-spi-1.0.0-SNAPSHOT.jar keycloak-irc-shim-1.0.0-SNAPSHOT.jar /opt/keycloak/providers/
 
 RUN /opt/keycloak/bin/kc.sh build
 ```
@@ -185,8 +348,8 @@ services:
       - ./keycloak-webhook-spi:/build
       - keycloak_providers:/providers
     command: >
-      sh -c "cd /build && mvn -q package -DskipTests &&
-             cp target/*.jar /providers/"
+      sh -c "cd /build && mvn -q package -DskipTests && mvn -q -f shim/pom.xml package -DskipTests &&
+             cp target/*.jar shim/target/*.jar /providers/"
 
   keycloak:
     image: quay.io/keycloak/keycloak:26.0.0
@@ -226,7 +389,9 @@ Set `send-all-events=true` and configure multiple webhook targets via comma-sepa
 ### Running Tests
 
 ```bash
-mvn test
+mvn test                                    # the webhook jar
+mvn -f shim/pom.xml test                    # the shim jar
+python3 -m unittest tools/tests/test_*.py   # the tools
 ```
 
 ### Local Development
