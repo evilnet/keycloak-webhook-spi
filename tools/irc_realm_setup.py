@@ -5,8 +5,9 @@
                        [--drop-legacy-scram-attributes]
     irc_realm_setup.py --url U --realm R --admin-user A --admin-pass-env VAR --show-flows
 
-Creates the realm role `irc-read-credentials` (GET /realms/R/irc/credentials/{username}) and,
-with --service-client, grants it to that client's service account.
+Creates the realm roles `irc-read-credentials` (GET /realms/R/irc/credentials/{username}) and
+`irc-manage-certfp` (/realms/R/irc/certfp/{username}) and, with --service-client, grants both to
+that client's service account.
 
 Copies the realm's bound direct-grant and browser flows (whatever they are: the built-in ones
 or custom ones) to `irc direct grant` and `irc browser`, puts the IRC steps in each as REQUIRED,
@@ -43,6 +44,13 @@ that name with other steps is somebody else's: the tool exits 1 before changing 
 Registers and enables the required action `irc-ecdsa-enroll` (not a default action), with which
 a user adds an ECDSA key from the account page.
 
+Declares the user attribute `x509_fingerprints` in the realm's User Profile (multivalued, seen by
+the user and admins, edited by nobody: only the irc-certfp credentials write it); it is the index
+those credentials keep, and the ircd searches it for a certificate login.  A declaration an earlier
+version made (edit for admins) is corrected.  Adds the event listener `irc-certfp-mirror` to the
+realm's event listeners, keeping the others; it keeps the attribute right when a certificate is
+removed on the account page or through the admin API.
+
 With --drop-legacy-scram-attributes, also removes the SCRAM verifier user attributes of earlier
 versions (scram_sha256_*, x3_scram_*) from every user and prints how many users it changed.  A user
 the admin API refuses is reported on standard error by name and counted as failed; the run goes on.
@@ -67,6 +75,7 @@ from kc_admin import Session, plain_http_problem
 # (name, description) of each realm role the tool creates and grants to --service-client.
 ROLES = (
     ("irc-read-credentials", "Read IRC credentials and account state (irc SPI endpoint)"),
+    ("irc-manage-certfp", "Add, list and remove users' IRC certificates (irc SPI endpoint)"),
 )
 
 SYNC_STEP = "irc-credential-sync"
@@ -83,6 +92,12 @@ FLOW_COPIES = (
 ECDSA_ENROLL = "irc-ecdsa-enroll"
 ECDSA_ENROLL_NAME = "IRC: add an ECDSA key"
 
+CERTFP_ATTRIBUTE = "x509_fingerprints"
+CERTFP_DISPLAY_NAME = "IRC certificate fingerprints (SHA-256)"
+CERTFP_VIEW = ("admin", "user")
+CERTFP_EDIT = ()   # nobody: an admin-API user update must not be able to erase or type the index
+CERTFP_LISTENER = "irc-certfp-mirror"
+
 # The providers the set-up relies on, by the SPI the server info lists them under.  The shim jar
 # brings the names a realm's data carries (the password policy, the login steps); the webhook jar
 # brings what they do (its hooks, listed under the shim's own SPIs) and everything else.
@@ -94,8 +109,10 @@ REQUIRED_PROVIDERS = (
     ("irc-login-step-hook", ACCOUNT_STATE_STEP),
     ("irc-login-step-hook", SYNC_STEP),
     ("required-action", ECDSA_ENROLL),
+    ("eventsListener", CERTFP_LISTENER),
     ("credential", "irc-scram-sha256"),
     ("credential", "irc-ecdsa-pubkey"),
+    ("credential", "irc-certfp"),
 )
 # SPIs whose provider ids repeat a name of another SPI: named with the SPI in a message.
 _HOOK_SPIS = ("irc-scram-policy-hook", "irc-login-step-hook")
@@ -154,6 +171,39 @@ def ensure_required_action(session, realm):
         _, action = session.request("GET", path)
     if not action.get("enabled") or action.get("defaultAction"):
         session.request("PUT", path, dict(action, enabled=True, defaultAction=False))
+
+
+def ensure_certfp_attribute(session, realm):
+    """Declare x509_fingerprints in the User Profile: multivalued, view for user and admin, edit for nobody.
+
+    The rest of the profile is sent back as it was read; nothing is sent when the declaration is already so.
+    Other settings of an existing declaration (display name, validations, annotations) are kept.
+    """
+    path = "/admin/realms/%s/users/profile" % _q(realm)
+    _, profile = session.request("GET", path)
+    attributes = profile.setdefault("attributes", [])
+    declared = next((a for a in attributes if a.get("name") == CERTFP_ATTRIBUTE), None)
+    permissions = {"view": list(CERTFP_VIEW), "edit": list(CERTFP_EDIT)}
+    if declared is None:
+        attributes.append({"name": CERTFP_ATTRIBUTE, "displayName": CERTFP_DISPLAY_NAME,
+                           "multivalued": True, "permissions": permissions})
+    else:
+        current = declared.get("permissions") or {}
+        if (declared.get("multivalued") is True and sorted(current.get("view") or []) == sorted(CERTFP_VIEW)
+                and sorted(current.get("edit") or []) == sorted(CERTFP_EDIT)):
+            return
+        declared["multivalued"] = True
+        declared["permissions"] = permissions
+    session.request("PUT", path, profile)
+
+
+def ensure_event_listener(session, realm):
+    """Add irc-certfp-mirror to the realm's event listeners, keeping the ones there; nothing is sent when present."""
+    path = "/admin/realms/%s" % _q(realm)
+    _, rep = session.request("GET", path)
+    listeners = rep.get("eventsListeners") or []
+    if CERTFP_LISTENER not in listeners:
+        session.request("PUT", path, {"eventsListeners": listeners + [CERTFP_LISTENER]})
 
 
 def _q(value):
@@ -505,6 +555,8 @@ def main(argv=None):
         flows = plan_flows(session, a.realm)   # so does this
         ensure_role(session, a.realm, a.service_client)
         ensure_required_action(session, a.realm)
+        ensure_certfp_attribute(session, a.realm)
+        ensure_event_listener(session, a.realm)
         apply_flows(session, a.realm, flows)
         if a.drop_legacy_scram_attributes:
             _, failed = drop_legacy_scram_attributes(session, a.realm)
