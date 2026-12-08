@@ -4,6 +4,7 @@ import org.jboss.logging.Logger;
 import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserModel;
+import org.keycloak.policy.PasswordPolicyConfigException;
 import org.keycloak.policy.PasswordPolicyProvider;
 import org.keycloak.policy.PolicyError;
 
@@ -21,6 +22,10 @@ public class ShimPasswordPolicyProvider implements PasswordPolicyProvider {
     private static final Logger LOG = Logger.getLogger(ShimPasswordPolicyProvider.class);
 
     public static final String ID = "scramSha256";
+    /** The iteration count of the SCRAM verifiers when the policy names none, and the range it accepts. */
+    public static final int DEFAULT_ITERATIONS = 4096;
+    public static final int MIN_ITERATIONS = 4096;
+    public static final int MAX_ITERATIONS = 10_000_000;
 
     private final KeycloakSession session;
 
@@ -50,9 +55,19 @@ public class ShimPasswordPolicyProvider implements PasswordPolicyProvider {
         return null;   // no user to make a verifier for
     }
 
+    /** The policy's value is the iteration count: {@code scramSha256} alone is the default, {@code scramSha256(n)} is n. */
     @Override
     public Object parseConfig(String value) {
-        return null;   // the policy takes no configuration
+        int iterations;
+        try {
+            iterations = value == null || value.isBlank() ? DEFAULT_ITERATIONS : Integer.parseInt(value.trim());
+        } catch (NumberFormatException e) {
+            throw new PasswordPolicyConfigException(ID + ": the value must be a number");
+        }
+        if (iterations < MIN_ITERATIONS || iterations > MAX_ITERATIONS) {
+            throw new PasswordPolicyConfigException(ID + ": the value must be " + MIN_ITERATIONS + " to " + MAX_ITERATIONS);
+        }
+        return iterations;
     }
 
     @Override

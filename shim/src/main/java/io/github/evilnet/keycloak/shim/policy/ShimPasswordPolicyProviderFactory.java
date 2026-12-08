@@ -44,12 +44,12 @@ public class ShimPasswordPolicyProviderFactory implements PasswordPolicyProvider
 
     @Override
     public String getConfigType() {
-        return null;   // no configuration
+        return PasswordPolicyProvider.INT_CONFIG_TYPE;   // the iteration count of the verifiers
     }
 
     @Override
     public String getDefaultConfigValue() {
-        return null;
+        return String.valueOf(ShimPasswordPolicyProvider.DEFAULT_ITERATIONS);
     }
 
     @Override

@@ -1,1 +1,2 @@
 io.github.evilnet.keycloak.shim.policy.ScramPolicyHookSpi
+io.github.evilnet.keycloak.shim.login.LoginStepHookSpi

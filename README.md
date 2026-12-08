@@ -2,6 +2,75 @@
 
 A reusable Keycloak extension that sends admin and user events to configurable webhook endpoints.
 
+## What the two jars provide
+
+The repository builds two jars.  `keycloak-webhook-spi` ("the webhook jar") holds the webhook
+listener and what lets IRC servers log users in against Keycloak alone, so an LDAP directory can
+be retired.  `keycloak-irc-shim` ("the shim jar", `shim/`) is small and holds the names a realm's
+stored data carries, so the realm keeps working while the webhook jar is out; see "The shim jar".
+Install both.  Each piece, with its id and the section that describes it (the jar is the webhook
+jar unless the row says otherwise):
+
+| Piece | Id | Section |
+|---|---|---|
+| Event listener sending admin and user events to the ircd | `webhook-events` | Quick Start, Configuration Options, Event Formats, Consumer contract |
+| Verify-only password hash providers for `{MD5}` (X3) and `{SSHA}` (OpenLDAP); **shim jar** | `x3-md5`, `ldap-ssha` | Legacy password hashes |
+| SCRAM-SHA-256 verifier credential type | `irc-scram-sha256` | SCRAM verifier |
+| Password policy that makes the verifier when a password is set; the name and its iteration count are the **shim jar's**, making the verifier is the webhook jar's | `scramSha256` | SCRAM verifier, The shim jar |
+| Authenticator making the verifier at password login, and removing legacy attribute verifiers that no longer match; the step's name is the **shim jar's**, what it does the webhook jar's | `irc-credential-sync` | SCRAM verifier, Legacy attribute verifiers, The shim jar |
+| Authenticator refusing the password grant of an account that is not fully set up, with the reasons; the step's name is the **shim jar's**, what it does the webhook jar's | `irc-account-state` | Account state, Password grant: why an account was refused, The shim jar |
+| Realm resource `irc`: `GET /realms/{realm}/irc/credentials/{username}` (role `irc-read-credentials`) | `irc`, role `irc-read-credentials` | Read endpoint |
+| Realm set-up tool (role, login flows) | `tools/irc_realm_setup.py` | Read endpoint, SCRAM verifier |
+| Tool loading `{MD5}` and `{SSHA}` hashes from an LDIF export | `tools/import_ldap_hashes.py` | Loading LDAP password hashes |
+
+## Deployment order
+
+The webhook jar changes how a realm behaves as soon as it is live, so do these in this order.
+
+1. **Install both jars and set the realm up.**  Copy both jars to `providers/`, run `kc.sh build` and
+   restart Keycloak (see "Deploy").  Add `scramSha256` to the realm's password policy.  Then run
+   `tools/irc_realm_setup.py` for the realm (see "Read endpoint" for the command).  It creates the
+   role `irc-read-credentials` and grants it to the service client given
+   with `--service-client`; copies the flows the realm has bound for direct grant and browser logins
+   to `irc direct grant` and `irc browser`, puts the IRC steps in them and binds the copies to the
+   realm.  The tool first checks that Keycloak has loaded
+   both jars and changes nothing if not; a run that stopped part-way can be run again.  On a realm
+   whose login flows were customised, run it with `--show-flows` first (see "Read endpoint"): it
+   refuses a flow whose other steps the IRC steps would change.
+2. **From the moment the webhook jar is live, before any IRC server changes:** it no longer writes the
+   old attribute-form SCRAM verifier (`scram_sha256_*`, `x3_scram_*`), and it removes a user's old
+   ones when their password changes or when they no longer match at a password login (see "Legacy
+   attribute verifiers").  An IRC server that still reads those attributes has no SCRAM verifier for
+   such a user until it reads the endpoint instead; password logins keep working.  So switch the
+   IRC servers to the endpoint promptly after step 1.
+   **This starts at the restart with this webhook jar, not at the set-up tool, in a realm whose password
+   policy already has `scramSha256`** (a realm that used the earlier version does).
+   There, do not install this version until the IRC servers can read the endpoint: every user who
+   changes their password in between is left without SCRAM for as long as that takes.
+3. **For an LDAP-federated realm:** the LDAP provider's "Validate password policy" switch decides
+   whether a password change made through Keycloak refreshes the verifier at once (on) or only at
+   the user's next password login (off, Keycloak's default).  See "SCRAM verifier".
+4. **The IRC servers:** read credentials and account state from the endpoint.  This is work on
+   the IRC server and is not part of these jars.
+5. **Only after every IRC server has stopped reading the old attributes:** run
+   `tools/irc_realm_setup.py ... --drop-legacy-scram-attributes`.  It removes them from every user
+   and prints how many users it changed.  It needs the realm's unmanaged-attribute policy to be
+   `ENABLED` or `ADMIN_EDIT` (see "Legacy attribute verifiers").
+6. **Retiring the LDAP directory.**  Before the maintenance window, while the directory is still
+   connected: take the census of hash schemes in the directory (the `ldapsearch` command under
+   "Loading LDAP password hashes"), run the LDAP provider's "Sync all users" so that every
+   directory user exists in Keycloak, and run `tools/import_ldap_hashes.py` as a dry run on an
+   export, to find the entries that will not load while they can still be fixed.  In the window:
+   back up Keycloak's database; block password changes (in the IRC services and in Keycloak); take
+   the final LDIF export; unlink the users from the LDAP provider (Keycloak's "Unlink users", which
+   keeps the accounts and their ids and drops their LDAP passwords) and remove the provider; then
+   run the tool as a dry run, and again with `--apply`.  From the unlink until the load finishes,
+   password logins fail.  Only
+   `{MD5}` and `{SSHA}` hashes are loaded; other schemes are reported as `unsupported:<scheme>` and
+   not loaded.  After the load, a user's SCRAM verifier is not served again until that user's next
+   password login (so a client that only does SCRAM must log in once with PLAIN).  See "Loading LDAP
+   password hashes".
+
 ## Features
 
 - Sends Admin Events (user management, group membership, credentials) via HTTP POST
@@ -16,7 +85,7 @@ A reusable Keycloak extension that sends admin and user events to configurable w
 ### Build
 
 ```bash
-mvn -f shim/pom.xml clean install      # the shim jar first (see "The shim jar"); the webhook jar compiles against it
+mvn -f shim/pom.xml clean install      # the shim jar first; the webhook jar compiles against it
 mvn clean package                      # the webhook jar
 ```
 
@@ -110,8 +179,8 @@ Sent for: UPDATE_CREDENTIAL, REMOVE_CREDENTIAL, UPDATE_PASSWORD, RESET_PASSWORD
 
 User events are forwarded with the event's own fields, mapped onto
 `resourceType`/`operationType` like an admin event; credential-change events
-additionally carry the user's `username` at the root and, when the realm's
-password policy stores them, the SCRAM-SHA-256 verifier attributes.
+additionally carry the user's `username` at the root.  No payload carries the
+SCRAM-SHA-256 verifier: an IRC server reads it from the read endpoint (below).
 
 ```json
 {
@@ -167,26 +236,46 @@ answered 200 and not acted on again, so a lost answer never applies an event twi
 
 ## The shim jar
 
-`shim/` builds a second, small jar, `keycloak-irc-shim`.  It holds the providers a realm's stored
-data depends on, so that they stay loaded while the larger jar is being updated or is taken out:
-without the provider that a stored value names, Keycloak cannot use that value.  It uses only
-Keycloak's provider interfaces (nothing from `keycloak-services`); the ones it uses have gained
-methods between Keycloak 15 and 26.8 but lost or changed none.
+A realm's stored data names providers: its password policy names `scramSha256`, its login flows
+name the steps `irc-account-state` and `irc-credential-sync`, and a stored password names the
+algorithm that verifies it.  Keycloak cannot do without a provider that stored data names:
 
-It holds:
-
-- **the `scramSha256` password policy.**  Keycloak parses a realm's password policy whenever it
-  loads the realm.  With `scramSha256` in the policy and no jar providing it, Keycloak 26.4
+- with `scramSha256` in a realm's password policy and no jar providing it, Keycloak 26.4.7
   answers every request to that realm with 500, the admin API for the realm included, and
-  Keycloak 26.8 does not start at all (`Password policy not found`).  The policy here never
-  refuses a password.  It hands each password set to the webhook jar, which makes the SCRAM
-  verifier; when the webhook jar is not loaded, or fails, it logs a warning and does nothing;
-- **the two legacy password hash providers** below.  Without them a password stored as `x3-md5`
-  or `ldap-ssha` is refused as wrong.
+  Keycloak 26.8.2 does not start at all (`Password policy not found`);
+- a login through a flow that names a step Keycloak has not loaded answers 500;
+- a password stored as `x3-md5` or `ldap-ssha` is refused as wrong without its provider.
 
-So the shim jar must always be installed.  The webhook jar may be taken out and put back: the
-realm keeps working meanwhile, and a password set in that time has no SCRAM verifier until it is
-set again.  Both states were tried on Keycloak 26.4.7 and 26.8.2.
+So those names live in a jar of their own, `keycloak-irc-shim`, which is small and uses only
+Keycloak's provider interfaces (nothing from `keycloak-services`); the ones it uses have gained
+methods between Keycloak 15 and 26.8 but lost or changed none.  It holds:
+
+- **the `scramSha256` password policy** with its iteration count.  It never refuses a password.
+  It hands each password set to the webhook jar, which makes the verifier;
+- **the login steps `irc-account-state` and `irc-credential-sync`**, as a flow names them and the
+  admin console shows them.  What each does is the webhook jar's;
+- **the two legacy password hash providers**, complete: they need nothing from the webhook jar.
+
+**The shim jar must always be installed.**  The webhook jar may be taken out and put back, say
+when it does not work on a new Keycloak version yet.  While it is out (tried on Keycloak 26.4.7
+and 26.8.2, with the realm bound to the flow copies and with only a client's direct grant
+overridden):
+
+- every login works: password grants, browser logins, passwords still stored as a legacy hash.
+  Passwords can be set, and the admin API and the account page work.  Each step that finds the
+  webhook jar missing succeeds and says so in the log once; the policy says so at each password
+  set;
+- an account that is not fully set up is still refused on the password grant, by Keycloak itself
+  (`invalid_grant`, "Account is not fully set up"), without `irc_state` and `irc_reasons`;
+- the IRC endpoint answers 404, so IRC logins by SCRAM have nothing to read;
+- no SCRAM verifier is made.  A password set in that time has no verifier served until the user's
+  next password login after the webhook jar is back;
+- the account page does not list the IRC credential type.
+
+Put the webhook jar back, run `kc.sh build` and restart: everything works again, with no set-up
+to repeat.  If the webhook jar fails while it is loaded, by no longer linking against the Keycloak
+it runs in, the shim treats that step or password set as if the jar were out (covered by unit
+tests, not provoked in a running Keycloak).
 
 ## Legacy password hashes
 
@@ -262,15 +351,15 @@ tool refuses `--apply` unless one of `--links` and `--match-by-username` is give
    can be fixed now, and run it again until the counts are what you expect.  It refuses a file
    that has an entry twice, and two entries that are linked to one user.
 
-**In the window:** back up Keycloak's database, block password
+**In the window ("Deployment order", step 6):** back up Keycloak's database, block password
 changes (IRC services and Keycloak), take the final LDIF export, run `--record-links` once more
 if users were added since, unlink the users from the LDAP
 provider (Keycloak's "Unlink users": the accounts and their ids stay, their LDAP passwords go) and
 remove the provider, then run the tool with `--links` as a dry run (the entries now show as
 `would-load`) and with `--apply`.  Until the load finishes, password logins fail.  After it, the
-original passwords log in.  Loading a hash makes no SCRAM verifier, and neither does the login
-that re-hashes it: the `scramSha256` policy makes one only when a password is set through
-Keycloak.
+original passwords log in, and a user's SCRAM verifier is not served again until that user's next
+password login (the loaded hash changes the password the verifier is bound to), so a client that
+only does SCRAM must log in once with PLAIN.
 
 Before it loads anything, `--apply` checks that Keycloak has the hash providers the entries need
 (`x3-md5`, `ldap-ssha`) and stops if not: without the shim jar the load would succeed, the users
@@ -296,8 +385,9 @@ A user still linked to a user-storage provider is not loaded: it is reported `li
 `--allow-linked` loads such users anyway, which freezes their passwords, because Keycloak asks
 the directory only about a user who has no local password: a password changed in the directory is
 then refused and the old one still logs in; a password reset through Keycloak answers 204, yet the
-new password is refused and the old one still logs in; and a later run reports
-`already-has-password`, so it cannot refresh the hash.
+new password is refused and the old one still logs in; a later run reports
+`already-has-password`, so it cannot refresh the hash; and the user's SCRAM verifier is not served
+until their next password login.
 
 It prints one line per outcome with its count, never a hash:
 
@@ -317,10 +407,10 @@ It prints one line per outcome with its count, never a hash:
 Exit status: 0 when no user failed, 1 when at least one did, 2 on a usage error or when
 the admin login or the connection fails (a connection lost part-way first prints the counts of
 what was done until then).  The admin password comes from the environment
-variable named by `--admin-pass-env`, never the command line.  The tool refuses a plain `http://`
+variable named by `--admin-pass-env`, never the command line.  Both tools refuse a plain `http://`
 URL unless it points at this machine (`localhost`, a loopback address), because the admin password
-and token would cross the network in clear; `--allow-http` overrides that.  It never follows a
-redirect.  The tool logs in again during a
+and token would cross the network in clear; `--allow-http` overrides that.  Neither follows a
+redirect.  Both tools log in again during a
 long run (before the admin token expires, or when a request answers 401), so a large file is
 not cut off by the master realm's token lifespan (60 s by default).
 
@@ -342,7 +432,7 @@ ldapsearch -x -LLL -o ldif-wrap=no -H ldap://HOST -D 'ADMIN_DN' -W -b 'USERS_BAS
 ### Custom Keycloak Image
 
 ```dockerfile
-FROM quay.io/keycloak/keycloak:26.0.0
+FROM quay.io/keycloak/keycloak:26.4.7
 
 COPY keycloak-webhook-spi-1.0.0-SNAPSHOT.jar keycloak-irc-shim-1.0.0-SNAPSHOT.jar /opt/keycloak/providers/
 
@@ -363,7 +453,7 @@ services:
              cp target/*.jar shim/target/*.jar /providers/"
 
   keycloak:
-    image: quay.io/keycloak/keycloak:26.0.0
+    image: quay.io/keycloak/keycloak:26.4.7
     depends_on:
       keycloak-spi-build:
         condition: service_completed_successfully
@@ -389,6 +479,339 @@ While written for the Nefarious ircd, this SPI can be used for:
 
 Set `send-all-events=true` and configure multiple webhook targets via comma-separated URLs.
 
+## Account state
+
+An IRC account is reported as `ok`, `incomplete` or `disabled`, with reason codes.
+A disabled user is `disabled` (reasons `["disabled"]`) whatever else is pending.
+Otherwise the reasons, in this order, are: `verify_email`, `update_password`, `configure_totp`,
+`update_profile`, `verify_profile`, `terms_and_conditions` (from the user's required actions),
+any other action as `action:<alias lowercased>` (sorted), `email_missing`, `email_unverified`.
+No reasons means `ok`.
+
+The required actions are those stored on the user and those Keycloak adds only at login (for
+example `verify_email` for an unverified email in a realm that verifies emails, `verify_profile`
+for a profile the realm finds incomplete).  Both the read endpoint and the password grant count
+both kinds, so they give the same state; password expiry is the one exception (see "Read endpoint").
+
+Two realm attributes switch the email rules on (both default `false`):
+`irc.requireEmail` (the user must have an email) and `irc.requireVerifiedEmail`
+(the user must have a verified email).  A user with no email (null or empty) gets
+`email_missing` when either is on; a user with an unverified email gets `email_unverified`
+when `irc.requireVerifiedEmail` is on.  The two email reasons never appear together.
+Both attributes apply to every client of the realm that uses the password grant (the realm's
+direct-grant flow is `irc direct grant`), not only to IRC.
+
+## Read endpoint
+
+`GET /realms/{realm}/irc/credentials/{username}` returns what an IRC server needs for a login.
+The caller sends a bearer token whose realm roles include `irc-read-credentials`:
+no token is 401, a token without the role is 403.  The username is matched case-insensitively
+and the path segment is percent-decoded.  An unknown user is 404 with body
+`{"error": "user_not_found"}`, and so is a client's service account (`service-account-<client>`),
+which is no IRC account.  The response is sent with `Cache-Control: no-store`.
+
+```json
+{"id": "<uuid>", "username": "alice", "state": "ok", "reasons": [], "locked": false, "secondFactors": [],
+ "scram": {"salt": "<b64>", "iterations": 4096, "storedKey": "<b64>", "serverKey": "<b64>"}}
+```
+
+`scram` is left out when the user has no SCRAM verifier, when the verifier no longer matches
+the user's current password, when the user has a second factor (see "Second factor" below), or
+while the account is locked (see "Lockout" below).
+`locked` is always present: whether the realm's brute-force detection has the account locked.
+`secondFactors` is always present: the kinds of second factor the user has in Keycloak, `otp`
+(a one-time code) and `webauthn` (a security key), `[]` when there is none.  The response carries the StoredKey and ServerKey by design; the
+endpoint never logs them.
+
+`state` and `reasons` (see "Account state") are what a password login would find at that moment.
+The endpoint runs the realm's required-action triggers for the user, the same ones the password
+grant runs, so an action Keycloak adds only at login is reported before any password login has
+happened.  The read changes nothing: the triggers run in a transaction of their own that is
+always rolled back, so an action a login would store on the user (`verify_email`) is reported
+but not stored.
+
+Password expiry (the password policy "Expire Password") is left to the password login.  Keycloak
+applies it only to a login that checked a password, and the endpoint checks none.  The password
+grant refuses an expired password with `update_password` and stores that action on the user;
+only from then on does the endpoint report it.  Until then a SCRAM login
+is not refused for an expired password.
+
+Create the roles (and give them to the IRC server's service account), and put the login steps in
+the realm's flows (see "Password grant: why an account was refused" and "SCRAM verifier" below),
+with the realm set-up tool, which is idempotent
+and uses only the Python standard library:
+
+```bash
+SETUP_PASS=... tools/irc_realm_setup.py --url https://kc.example --realm myrealm \
+    --admin-user admin --admin-pass-env SETUP_PASS --service-client ircd
+```
+
+Before it changes anything the tool checks two things and exits 1 with one line if either fails:
+that Keycloak has loaded both jars' providers (it names the missing ones), and that the realm's
+bound flows can be copied.  A run that stopped part-way (a lost connection, a refusal) can be run
+again: a flow named `irc direct grant` or `irc browser` that the realm does not bind yet is taken
+over when its steps are those of the bound flow, with or without IRC steps, and is then finished
+and bound.  A flow of either name with other steps is not the tool's: it exits 1 and says so;
+remove or rename that flow and run the tool again.
+
+**A realm with customised login flows.**  Look before changing anything:
+
+```bash
+tools/irc_realm_setup.py --url https://kc.example --realm myrealm \
+    --admin-user admin --admin-pass-env KC_ADMIN_PASS --show-flows
+```
+
+This only reads, and needs neither jar installed.  It prints the flows the realm binds for browser
+and direct-grant logins, and the flow of every client that overrides one, each as a tree of its
+steps with their requirements (a step's configuration is never printed, only that it has one), and
+says for each whether the IRC steps can be placed in it:
+
+```
+browserFlow: "passwordless browser" (custom)
+  ALTERNATIVE  auth-cookie
+  ALTERNATIVE  sub-flow "login"
+    ALTERNATIVE  auth-username-password-form
+    ALTERNATIVE  webauthn-authenticator-passwordless
+  IRC steps: cannot be placed: the level of its auth-username-password-form step has ALTERNATIVE
+  steps and no REQUIRED one (...); a REQUIRED step there would make Keycloak skip those alternatives.
+```
+
+The IRC steps are REQUIRED, and Keycloak runs the ALTERNATIVE steps of a level only when that
+level has no REQUIRED one.  So a step put beside a password form that is one of several ways to
+log in would switch the others off, without any error.  The tool refuses such a flow before it
+changes anything, as it refuses a flow with more than one password step.  A client that overrides
+a flow does not use the realm's flow: the tool lists it but does not set it up.
+
+## Password grant: why an account was refused
+
+Keycloak refuses the password grant of an enabled account with pending required actions with
+HTTP 400 and one fixed message, whatever is pending.  The authenticator `irc-account-state`
+("IRC account state"), placed at the end of the direct-grant flow, refuses such an account
+itself, with Keycloak's own two fields and the account state (see "Account state" above):
+
+```json
+{"error": "invalid_grant", "error_description": "Account is not fully set up",
+ "irc_state": "incomplete", "irc_reasons": ["verify_email"]}
+```
+
+`error` and `error_description` are exactly Keycloak's, so an IRC server that does not know the
+two new fields behaves as before.  `irc_reasons` is in the order "Account state" gives.
+
+- It runs only once every factor the flow demands is satisfied, at the point where Keycloak
+  applies its own required-action check.  A wrong password gets Keycloak's
+  `Invalid user credentials` and no reason.  An account with a second factor (OTP) gets
+  Keycloak's own answer until that factor is supplied: the right password without the code is
+  refused exactly as a wrong password is, with no reason; the reasons come only with the
+  password and a valid code.  An account whose second factor the flow cannot check is refused
+  with `second_factor` (see "Second factor" under "SCRAM verifier").
+- A disabled account is refused before the password step by Keycloak's own username step
+  (`Account disabled`), with or without the right password; that is unchanged and carries no
+  `irc_*` fields.
+- Before applying the rule it evaluates the realm's required-action triggers for the user, as the
+  password grant itself does after the flow, so an action Keycloak adds at login is named too:
+  for example `verify_profile` for a user whose profile the realm's user profile finds incomplete
+  (such as a user without an email when the profile requires one).
+- The email rules (`email_missing`, `email_unverified`) apply only when the realm turns them on.
+- The refusal records the login event error Keycloak records (`resolve_required_actions`), and
+  like Keycloak's own refusal it does not count as a failed login for brute-force detection.
+- A complete account gets its token as before.
+
+The realm set-up tool makes `irc-account-state` and then `irc-credential-sync` the last two
+top-level steps of `irc direct grant`, REQUIRED, after every other step of the flow (the
+conditional OTP sub-flow, and anything a custom flow adds), so an account refused here does not
+reach the verifier sync.  The step is not put in `irc browser`: a browser login shows Keycloak's
+own required-action screens.  A realm an earlier version of the tool set up is brought to this
+layout on the next run.
+
+## SCRAM verifier
+
+The verifier is a credential of type `irc-scram-sha256` (SHA-256, 16-byte salt), bound to the
+password it was derived from.
+
+**Iteration count.**  The count is the value of the `scramSha256` password policy: `scramSha256`
+alone means 4096, `scramSha256(n)` means n, from 4096 to 10000000 (a value outside that is
+refused when the policy is saved).  The endpoint hands each user's count to the IRC server with
+the verifier, so nothing else has to change with it.  What the count buys: whoever obtains
+verifiers (the role `irc-read-credentials` reads any user's) can guess passwords offline, at a
+cost per guess that grows with the count.  What it costs: every SCRAM login makes the user's
+client compute that many HMACs, and Keycloak computes them once at each password set and once
+at each password login.  A changed count applies to a user from their next password set or
+password login; until then their existing verifier stays valid.
+
+Keycloak sees a plaintext password at two moments, and the verifier is made at both:
+
+- **Password set through Keycloak** (admin reset, account console, required action,
+  registration) when the realm's password policy includes `scramSha256`.  The policy never
+  rejects a password.  The verifier is stored once the new password is saved: for a user with
+  a local password, when that password changed; for an LDAP-linked user, when the new password
+  validates against the directory.  Nothing is stored when the change is refused or fails, and
+  an existing verifier stays as it was.
+- **Password login**, by the authenticator `irc-credential-sync` ("IRC credential sync"):
+  last in the direct-grant flow (after any second factor, so it runs only for a complete
+  login), and directly after the username/password form in the browser flow (only that form's
+  request carries the password).  It derives a verifier when the user has none for
+  the current password, or when the stored one is not a verifier of the password just proven
+  (this is what repairs an LDAP-linked user whose password changed in the directory).  It
+  never fails a login, and a login that proved no password changes nothing.  The verifier is
+  written after the login's transaction has committed, and only once the password just proven is
+  checked again and is still the user's: a login racing a password change stores nothing.
+
+A verifier can also be loaded through the admin API, as a credential of type `irc-scram-sha256`
+in a user update (`secretData` `{"storedKey", "serverKey"}`, `credentialData` `{"salt",
+"iterations"}`, all base64 but the count).  It is stored only when well formed: both keys 32
+bytes, a salt of 8 to 128 bytes, 4096 to 10000000 iterations.  Anything else is refused with 400
+and changes nothing, and a stored verifier that is not well formed is never served.  Keycloak
+cannot check that a loaded verifier belongs to the user's password; the user's next password
+login through the IRC flows replaces one that does not.
+
+**Who can load one.**  Loading a verifier gives the account a second password for IRC, and it
+goes through the user update, which Keycloak guards with the right to manage the user, not with
+the right to reset passwords.  For an admin with the `manage-users` role that is no difference:
+they can reset the password as well.  With fine-grained admin permissions it can be one: an admin
+who may manage a user but was explicitly denied *reset-password* can still load an IRC verifier
+for a password they know, and the user sees nothing change.  The jar does not check
+reset-password here.  If you hand out those two permissions separately, treat "manage" as
+including "set the IRC password".
+
+A password loaded pre-hashed through the admin API has no verifier until the user's first
+password login.  An LDAP-linked user has no local password for the verifier to follow, so after
+a password change made in the directory alone the old verifier is still served until the user
+next logs in through Keycloak.  The same holds for a password change made through Keycloak
+when the LDAP provider's "Validate password policy" switch is off (Keycloak's default): the
+change goes to the directory without reaching any password policy, so the verifier is refreshed
+only at the user's next password login.  Turn the switch on to refresh it at once.
+
+The realm set-up tool also puts `irc-credential-sync` in place: it copies the flows the realm
+has bound for direct grant and browser logins (the built-in ones or custom ones) to
+`irc direct grant` and `irc browser`, adds the step as REQUIRED (in `irc direct grant` last,
+after `irc-account-state`; in `irc browser` directly after the username/password form, in the
+same sub-flow), and binds both copies to the realm.  If a
+bound flow has no password step, the tool exits 1 and changes nothing.  The step is also what
+makes the account page list the IRC login entry (read-only).  The copies are copies: they do not
+follow later edits to the flows they were copied from, nor the changes a Keycloak upgrade migrates
+into the built-in flows.
+
+### Second factor
+
+A user who has a second factor in Keycloak cannot be reached by a password alone on IRC.
+
+- **SCRAM** proves the password only, and the IRC server checks it by itself.  So the read
+  endpoint serves no verifier for a user with a second factor; `secondFactors` says which kinds
+  the user has.  The verifier is still kept in step with the password (in the browser flow it is
+  derived when the username/password form succeeds), and is served again at the next password
+  login once the user has no second factor any more.
+- **A password grant** (what an IRC server does for PLAIN) is refused with the reason
+  `second_factor` unless the flow itself checked the factor:
+
+  ```json
+  {"error": "invalid_grant", "error_description": "Second factor required",
+   "irc_state": "second_factor", "irc_reasons": ["second_factor"], "irc_second_factors": ["webauthn"]}
+  ```
+
+  Keycloak's own OTP step checks a one-time code when the grant carries one (`totp`), and such
+  a login is complete; without the code Keycloak refuses it as it refuses a wrong password.  A
+  flow with no OTP step does not check it, and nothing in a password grant can check a security
+  key: those are refused as above, after the password proved right.
+- **Logins by ECDSA key or certificate**, and the browser sign-in behind OAUTHBEARER, are not
+  affected: `state` stays what it is, and Keycloak's browser flow asks for every factor itself.
+
+A passkey for passwordless login (`webauthn-passwordless`) is not a second factor here: it stands
+in for the password in the browser.
+
+### Lockout
+
+Keycloak's brute-force detection locks an account for a time after wrong passwords, and refuses
+every password login while the lock is on.  SCRAM is checked by the IRC server from the verifier
+alone, so the read endpoint asks the realm's brute-force protector, reports `locked`, and serves
+no verifier while it is true.  `state` and `reasons` stay what they are: the account itself is in
+order, and logins by ECDSA key or certificate are not held back by a lock that wrong passwords
+caused.  With brute-force detection off in the realm, `locked` is always `false`.  A user
+disabled by Keycloak's permanent lockout is `locked` too, and `disabled` like any disabled user.
+
+What this does not do:
+
+- A wrong SCRAM proof is refused by the IRC server and never reaches Keycloak, so it is not
+  counted there.  Guessing through SCRAM is limited by the IRC server alone; `locked` only
+  stops serving the verifier once guesses through Keycloak (PLAIN, the web) have locked the
+  account.
+- The endpoint is asked for a user, not for a login from somewhere.  A protector that locks per
+  place (the `brute-force` module in this repository: strangers are locked while the owner's
+  familiar addresses stay open) answers it with the lock for all strangers.  While that lock is
+  on, the owner can still log in with PLAIN from a familiar address, but not with SCRAM.
+
+### Legacy attribute verifiers
+
+Earlier versions kept the verifier in user attributes, and IRC servers deployed before the
+credential still read them: `scram_sha256_{salt,iterations,stored_key,server_key}`, then X3's
+`x3_scram_*` and `x3_scram_sha256_*` with the same suffixes.  The webhook jar never leaves one it knows
+is for a different password:
+
+- a password set through Keycloak removes every legacy attribute when it stores the new
+  verifier;
+- a password login checks each family present against the password just proven and removes the
+  ones that do not match or cannot be read, keeping the ones that match (servers that still read
+  attributes need them); when that password is no longer the user's by then (a password change
+  committed after the login), it removes nothing.
+
+The removal runs after the verifier is stored, in a transaction of its own, so a failed removal
+never undoes or prevents the verifier or the password change.  It writes to Keycloak's own
+database, where these attributes live, so it also works for a user linked to a READ_ONLY LDAP
+provider.
+
+Run `--drop-legacy-scram-attributes` (it removes those attributes from every user and prints how
+many users it changed) only after every IRC server has stopped reading them.  It needs the
+realm's unmanaged attribute policy to let an admin edit them (`ENABLED` or `ADMIN_EDIT`).  A user
+the admin API refuses is reported on standard error by name and counted; the run goes on, prints
+how many users failed, and the tool exits 1.
+
+## Upgrading, removing, rolling back
+
+After the set-up the realm depends on the shim jar for everything and on the webhook jar for the
+IRC features only; "The shim jar" says what was tried and what each state does.  In short:
+**Keycloak must never start without the shim jar** while a realm's password policy names
+`scramSha256`; the webhook jar can be taken out and put back.
+
+**Upgrading Keycloak.**  Build both jars against the new version (`-Dkeycloak.version=<version>`
+on both builds) and run the tests against it before the upgrade, and install them with the
+upgrade, before the first start.  Besides Keycloak's provider interfaces the webhook jar calls
+classes Keycloak does not promise to keep stable (`AuthenticationManager`, `AppAuthManager`,
+`ErrorResponse`, `EventBuilder`, `KeycloakModelUtils`, `UserCache`); they can change in any
+release, which is why the tests come first.  If the webhook jar does not work on the new version,
+take it out and run on the shim jar until it does.  Jars built against 26.4.7 run on 26.8.2: the
+integration tests pass there except those that expect HTTP 401 for a wrong password on the
+password grant, which Keycloak 26.8 answers with 400 (the body is the same).  Keycloak 26.7 and
+later refuse to enlist work in a transaction whose commit has begun (`IllegalStateException:
+Transaction already completed`); the webhook jar enlists everything before that.
+
+**Removing both jars.**  Undo the set-up first, while they are loaded: bind the realm's
+direct-grant and browser flows back to the flows they were copied from (the built-in ones are
+`direct grant` and `browser`) and remove `scramSha256` from the password policy.  Then remove the jars, run `kc.sh build` and restart.  The credentials of the
+webhook jar's types stay in the database, unused.  Keep the shim jar for as long as a password is
+still stored as `x3-md5` or `ldap-ssha` ("Loading LDAP password hashes" shows how to count them):
+without it such a user cannot log in until their password is reset.
+
+**If Keycloak has started, or failed to start, without the shim jar.**  Put it back and restart;
+that is the first thing to try.  If it cannot be put back, this is the way out without it,
+rehearsed on Keycloak 26.4.7 with the development database (not on PostgreSQL), before the jar
+was split in two:
+
+1. Take `scramSha256` out of the realm's policy in the database, since the admin API cannot load
+   the realm: `UPDATE realm SET password_policy = NULL WHERE name = '<realm>';` when it is the
+   only policy, else the stored value without that entry (entries are joined by ` and `).
+   Then start Keycloak.
+2. Now the admin API answers.  Bind the realm's direct-grant and browser flows back to `direct
+   grant` and `browser` (Authentication, or `PUT /admin/realms/<realm>` with `directGrantFlow`
+   and `browserFlow`).  Logins work from here on, except for passwords still stored as `x3-md5`
+   or `ldap-ssha`.
+In that rehearsal the jar was put back after these steps: `irc_realm_setup.py` ran again,
+`scramSha256` went back into the policy, and the stored verifiers and legacy password hashes
+were all still there and worked.
+
+**Going back to the earlier webhook jar.**  The earlier version (attribute verifiers) does not
+read the credentials this one writes, and this one removes the attribute verifiers as passwords
+change, so going back leaves users without a SCRAM verifier until their next password change.
+Undo the set-up as for a removal before swapping the webhook jar, except for the password policy.
+
 ## Development
 
 ### Requirements
@@ -400,15 +823,18 @@ Set `send-all-events=true` and configure multiple webhook targets via comma-sepa
 ### Running Tests
 
 ```bash
-mvn -f shim/pom.xml install                 # the shim jar: its tests, and installed for the next line
-mvn test                                    # the webhook jar
-python3 -m unittest tools/tests/test_*.py   # the tools
+mvn -f shim/pom.xml install                      # the shim jar: its unit tests, and installed for the next line
+mvn test                                         # the webhook jar's unit tests
+python3 -m unittest tools/tests/test_*.py        # the tools' unit tests
 ```
+
+Everything that needs a running Keycloak (the endpoints, the flows, the tools end to end) is
+tested from the testnet repository (`tests/src/keycloak-spi/`, compose profile `spi-it`).
 
 ### Local Development
 
 1. Start Keycloak in dev mode
-2. Deploy the JAR to providers/
+2. Deploy both JARs to providers/
 3. Rebuild: `kc.sh build`
 4. Enable the listener in Admin Console
 5. Use a tool like webhook.site or ngrok to test webhook delivery
