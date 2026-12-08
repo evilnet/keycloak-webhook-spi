@@ -96,6 +96,7 @@ class DropLegacyAttributes(unittest.TestCase):
                 mock.patch.object(irc_realm_setup, "check_providers"), \
                 mock.patch.object(irc_realm_setup, "plan_flows"), \
                 mock.patch.object(irc_realm_setup, "ensure_role"), \
+                mock.patch.object(irc_realm_setup, "ensure_required_action"), \
                 mock.patch.object(irc_realm_setup, "apply_flows"), \
                 mock.patch.object(irc_realm_setup, "drop_legacy_scram_attributes", return_value=(3, 1)), \
                 mock.patch.dict(os.environ, {"KC_PW": "pw"}):
@@ -164,17 +165,18 @@ class ProvidersPreflight(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertEqual([(m, p) for m, p, _ in kc.calls], [("GET", "/admin/serverinfo")])
         self.assertEqual(len(err.strip().splitlines()), 1)
-        for provider in ("irc-account-state", "irc-credential-sync", "irc-scram-sha256"):
+        for provider in ("irc-account-state", "irc-credential-sync", "irc-ecdsa-enroll", "irc-ecdsa-pubkey"):
             self.assertIn(provider, err)
 
     def test_a_jar_missing_one_provider_names_only_that_one(self):
         kc = FakeKeycloak(answer=lambda method, path, token: (200, _serverinfo(
             **{"password-policy": ["scramSha256"], "authenticator": ["irc-account-state", "irc-credential-sync"],
                "irc-scram-policy-hook": ["module"], "irc-login-step-hook": ["irc-account-state", "irc-credential-sync"],
-               "credential": []})))
+               "required-action": [],
+               "credential": ["irc-scram-sha256", "irc-ecdsa-pubkey"]})))
         status, err = self.run_main(kc)
         self.assertEqual(status, 1)
-        self.assertIn("irc-scram-sha256", err)
+        self.assertIn("irc-ecdsa-enroll", err)
         self.assertNotIn("irc-account-state", err)
 
     def test_the_shim_jar_alone_is_refused_naming_the_webhook_jars_hooks(self):

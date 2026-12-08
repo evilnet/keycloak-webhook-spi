@@ -1,5 +1,6 @@
 package io.github.evilnet.keycloak.irc.rest;
 
+import io.github.evilnet.keycloak.irc.ecdsa.IrcEcdsaCredentialProvider;
 import io.github.evilnet.keycloak.irc.scram.IrcScramCredentialProvider;
 import io.github.evilnet.keycloak.irc.scram.ScramVerifier;
 import io.github.evilnet.keycloak.irc.state.AccountState;
@@ -70,6 +71,7 @@ public class IrcCredentialsResource {
             Optional<ScramVerifier> scram = new IrcScramCredentialProvider(session).current(user);
             scram.ifPresent(v -> body.put("scram", scramBody(v)));
         }
+        new IrcEcdsaCredentialProvider(session).current(user).ifPresent(pem -> body.put("ecdsaPublicKey", pem));
         return RoleGate.reply(Response.Status.OK, body);
     }
 
